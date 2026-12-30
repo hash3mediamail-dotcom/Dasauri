@@ -19,6 +19,9 @@ import {
   Camera,
   Download,
   Globe,
+  KeyRound,
+  Copy,
+  ShieldCheck,
 } from 'lucide-react';
 import { apiFetch, resolveMediaUrl } from '../lib/api';
 import { fastUploadFile } from '../lib/fastUpload';
@@ -107,7 +110,7 @@ const MENU_ROWS: Array<{
   {
     id: 'password',
     title: 'Security',
-    subtitle: 'Change password & saved accounts',
+    subtitle: 'Change password & Authenticator App (2FA)',
     icon: Lock,
     iconBg: 'bg-[#ECFDF5]',
     iconColor: 'text-[#10B981]',
@@ -196,6 +199,13 @@ export function SettingsView({
   const [uploadingPhoto, setUploadingPhoto] = useState<'avatar' | 'cover' | null>(null);
   const [savingDefaultVis, setSavingDefaultVis] = useState(false);
   const [downloadingIcon, setDownloadingIcon] = useState(false);
+  const [totpSetupData, setTotpSetupData] = useState<{
+    secret: string;
+    otpauth_uri: string;
+    qr_data_url: string;
+  } | null>(null);
+  const [totpCodeInput, setTotpCodeInput] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -338,6 +348,63 @@ export function SettingsView({
       onNotify('Password updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Password change failed.');
+    }
+  }
+
+  async function startTotpSetup() {
+    setError('');
+    setTotpBusy(true);
+    try {
+      const res = await apiFetch<{
+        secret: string;
+        otpauth_uri: string;
+        qr_data_url: string;
+      }>('/api/profile/2fa/setup', { method: 'POST' });
+      setTotpSetupData(res);
+      setTotpCodeInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start authenticator setup.');
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
+  async function enableTotp(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setTotpBusy(true);
+    try {
+      const res = await apiFetch<{ user: Profile }>('/api/profile/2fa/enable', {
+        method: 'POST',
+        body: JSON.stringify({ code: totpCodeInput.trim() }),
+      });
+      onUserUpdated(res.user);
+      setTotpSetupData(null);
+      setTotpCodeInput('');
+      onNotify('Authenticator App (2FA) enabled. You will enter a code on every login.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid authenticator code.');
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
+  async function disableTotp(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setTotpBusy(true);
+    try {
+      const res = await apiFetch<{ user: Profile }>('/api/profile/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: totpCodeInput.trim() }),
+      });
+      onUserUpdated(res.user);
+      setTotpCodeInput('');
+      onNotify('Authenticator App (2FA) disabled.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not disable authenticator.');
+    } finally {
+      setTotpBusy(false);
     }
   }
 
@@ -645,29 +712,157 @@ export function SettingsView({
           )}
 
           {tab === 'password' && (
-            <form onSubmit={changePassword} className="space-y-3.5 max-w-md">
-              <p className="text-xs text-[#64748B]">Keep your account secure with a strong password.</p>
-              <input
-                type="password"
-                required
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Current password"
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CED0D4] text-sm"
-              />
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="New password (6+ characters)"
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CED0D4] text-sm"
-              />
-              <button type="submit" className="min-h-[44px] px-6 rounded-xl bg-[#1877F2] text-white text-sm font-semibold">
-                Update Password
-              </button>
-            </form>
+            <div className="space-y-6 max-w-md">
+              <form onSubmit={changePassword} className="space-y-3.5">
+                <p className="text-xs text-[#64748B]">Keep your account secure with a strong password.</p>
+                <input
+                  type="password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Current password"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CED0D4] text-sm"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="New password (6+ characters)"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CED0D4] text-sm"
+                />
+                <button type="submit" className="min-h-[44px] px-6 rounded-xl bg-[#1877F2] text-white text-sm font-semibold">
+                  Update Password
+                </button>
+              </form>
+
+              {/* Authenticator App (TOTP 2FA) */}
+              <div className="pt-5 border-t border-[#E4E6EB] space-y-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#0B1B3F] flex items-center gap-1.5">
+                      <KeyRound className="w-4 h-4 text-[#1877F2]" />
+                      Authenticator App (2FA)
+                    </h3>
+                    <p className="text-xs text-[#64748B] mt-0.5 leading-relaxed">
+                      When enabled, every login requires a 6-digit code from Google Authenticator, Authy, or 2FAS before opening your account.
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 ${
+                      user.totp_enabled
+                        ? 'bg-[#DCFCE7] text-[#166534]'
+                        : 'bg-[#F1F5F9] text-[#475569]'
+                    }`}
+                  >
+                    {user.totp_enabled ? 'Enabled' : 'Off'}
+                  </span>
+                </div>
+
+                {user.totp_enabled ? (
+                  <form onSubmit={disableTotp} className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E4E6EB] space-y-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#166534]">
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      Your account is protected with an Authenticator App.
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={totpCodeInput}
+                      onChange={(e) => setTotpCodeInput(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                      placeholder="Enter 6-digit code to disable"
+                      className="w-full min-h-[42px] px-3.5 rounded-xl border border-[#CED0D4] bg-white text-sm font-mono tracking-widest"
+                    />
+                    <button
+                      type="submit"
+                      disabled={totpBusy || totpCodeInput.length !== 6}
+                      className="min-h-[40px] px-4 rounded-xl bg-[#FEF2F2] hover:bg-[#FEE2E2] border border-[#FECACA] text-[#B91C1C] text-xs font-bold disabled:opacity-50"
+                    >
+                      {totpBusy ? 'Disabling...' : 'Disable Authenticator'}
+                    </button>
+                  </form>
+                ) : !totpSetupData ? (
+                  <button
+                    type="button"
+                    disabled={totpBusy}
+                    onClick={startTotpSetup}
+                    className="min-h-[42px] px-5 rounded-xl bg-[#E7F3FF] hover:bg-[#DBEAFE] text-[#1877F2] text-xs font-bold inline-flex items-center gap-2 disabled:opacity-60"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    {totpBusy ? 'Generating Secret...' : 'Set Up Authenticator App'}
+                  </button>
+                ) : (
+                  <form onSubmit={enableTotp} className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#CFE0FF] space-y-3.5">
+                    <p className="text-xs font-bold text-[#0B1B3F]">
+                      1. Scan this QR code in your Authenticator app, or copy the setup key:
+                    </p>
+                    <div className="flex flex-col sm:flex-row items-center gap-4">
+                      <img
+                        src={totpSetupData.qr_data_url}
+                        alt="Authenticator QR Code"
+                        className="w-40 h-40 rounded-xl border border-[#E4E6EB] bg-white p-1.5 shrink-0"
+                      />
+                      <div className="w-full min-w-0 space-y-2">
+                        <p className="text-[11px] font-semibold text-[#64748B]">Manual Setup Key</p>
+                        <div className="p-2.5 rounded-lg bg-white border border-[#E4E6EB] font-mono text-xs break-all text-[#0B1B3F]">
+                          {totpSetupData.secret}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(totpSetupData.secret).catch(() => {});
+                            onNotify('Setup key copied.');
+                          }}
+                          className="min-h-[34px] px-3 rounded-lg bg-white border border-[#CED0D4] hover:bg-[#F1F5F9] text-xs font-semibold text-[#0B1B3F] inline-flex items-center gap-1.5"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy Setup Key
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold text-[#0B1B3F]">
+                        2. Enter the 6-digit code from your app to activate:
+                      </p>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={totpCodeInput}
+                        onChange={(e) => setTotpCodeInput(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CED0D4] bg-white text-base font-mono tracking-[0.3em] text-center focus:border-[#1877F2] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="submit"
+                        disabled={totpBusy || totpCodeInput.length !== 6}
+                        className="min-h-[42px] px-5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-50 text-white text-xs font-bold"
+                      >
+                        {totpBusy ? 'Verifying...' : 'Verify & Enable Authenticator'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTotpSetupData(null);
+                          setTotpCodeInput('');
+                        }}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#E4E6EB] text-[#050505] text-xs font-semibold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>
           )}
 
           {tab === 'notifications' && (

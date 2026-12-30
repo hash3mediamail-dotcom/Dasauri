@@ -216,9 +216,10 @@
         "adminId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "title": { "type": "string", "maxLength": 140 },
         "body": { "type": "string", "maxLength": 1500 },
+        "visibility": { "type": "string", "enum": ["public"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["adminId", "title", "body", "createdAt"]
+      "required": ["adminId", "title", "body", "visibility", "createdAt"]
     },
     "Report": {
       "title": "User Report",

@@ -33,6 +33,7 @@ export interface Profile {
   default_post_visibility?: PostVisibility | null;
   role: UserRole;
   email_verified?: boolean;
+  totp_enabled?: boolean;
   referral_code: string;
   referred_by: string | null;
   followers_count: number;
@@ -103,6 +104,7 @@ export interface PostItem {
   is_public_broadcast: boolean;
   liked_by_me?: boolean;
   saved_by_me?: boolean;
+  viewed_by_me?: boolean;
   likers?: PostLiker[];
   comments?: PostComment[];
   ads?: VideoAd[];

@@ -9,6 +9,7 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { initializeApp as initFirebaseAdminApp, getApps as getFirebaseAdminApps, getApp as getFirebaseAdminApp } from 'firebase-admin/app';
 import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import QRCode from 'qrcode';
 import {
   OAUTH_SESSION_COOKIE_NAME,
   OAUTH_STATE_COOKIE_NAME,
@@ -135,6 +136,9 @@ interface StoredUser {
   default_post_visibility?: 'public' | 'followers' | null;
   role: 'user' | 'admin';
   email_verified: boolean;
+  totp_enabled?: boolean;
+  totp_secret?: string | null;
+  totp_pending_secret?: string | null;
   password_salt: string;
   password_hash: string;
   referral_code: string;
@@ -163,6 +167,7 @@ interface StoredOtpLog {
   id: string;
   email: string;
   code_hash: string;
+  purpose?: 'register' | 'reset';
   provider: 'brevo' | 'fallback_noreply';
   sent_date: string;
   expires_at: string;
@@ -191,6 +196,7 @@ interface StoredPost {
   is_public_broadcast: boolean;
   liked_by: string[];
   saved_by: string[];
+  viewed_by?: string[];
   comments: Array<{
     id: string;
     post_id: string;
@@ -827,7 +833,7 @@ function setSessionCookie(req: express.Request, res: express.Response, token: st
     'HttpOnly',
     https ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (https) parts.push('Secure');
+  if (https) parts.push('Secure', 'Partitioned');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
@@ -841,8 +847,132 @@ function clearSessionCookie(req: express.Request, res: express.Response) {
     'HttpOnly',
     https ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (https) parts.push('Secure');
+  if (https) parts.push('Secure', 'Partitioned');
   res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function generateBase32Secret(byteLen = 20): string {
+  const bytes = crypto.randomBytes(byteLen);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function decodeBase32(base32: string): Buffer {
+  const clean = base32.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function computeTotp(secretBase32: string, stepOffset = 0): string {
+  const key = decodeBase32(secretBase32);
+  const counter = Math.floor(Date.now() / 1000 / 30) + stepOffset;
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(msg).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    (((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)) %
+    1_000_000;
+  return String(code).padStart(6, '0');
+}
+
+function verifyTotpCode(secretBase32: string | null | undefined, rawCode: string): boolean {
+  if (!secretBase32) return false;
+  const code = String(rawCode || '').replace(/\s+/g, '').trim();
+  if (!/^\d{6}$/.test(code)) return false;
+  const inputBuf = Buffer.from(code);
+  for (const offset of [-1, 0, 1]) {
+    const candidateBuf = Buffer.from(computeTotp(secretBase32, offset));
+    if (inputBuf.length === candidateBuf.length && crypto.timingSafeEqual(inputBuf, candidateBuf)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface ScopedChallengePayload {
+  uid: string;
+  purpose: '2fa' | 'pw_reset';
+  exp: number;
+}
+
+function signScopedToken(payloadObj: ScopedChallengePayload): string {
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(`scoped::${payload}`).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyScopedToken(
+  token: string | undefined,
+  expectedPurpose: '2fa' | 'pw_reset'
+): ScopedChallengePayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(`scoped::${payload}`).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as ScopedChallengePayload;
+    if (!parsed?.uid || parsed.purpose !== expectedPurpose || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function maskEmailAddress(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!domain) return '***';
+  const head = local.slice(0, 2);
+  return `${head}***@${domain}`;
+}
+
+function maskPhoneNumber(phone: string): string {
+  const digits = phone.replace(/[^0-9]/g, '');
+  if (digits.length <= 4) return '****';
+  return `***${digits.slice(-4)}`;
+}
+
+function getAutoAccountUsers(): StoredUser[] {
+  ensureSeededTestAccounts();
+  return DEFAULT_TEST_ACCOUNTS.map((acc) =>
+    db.users.find((u) => u.username.trim().toLowerCase() === acc.username.trim().toLowerCase())
+  ).filter((u): u is StoredUser => Boolean(u));
 }
 
 function sanitizeUrl(url?: string | null): string | null {
@@ -867,8 +997,18 @@ function sanitizeHexColor(input: string | undefined, fallback: string): string {
 }
 
 function publicProfile(u: StoredUser) {
-  const { password_hash: _h, password_salt: _s, last_device_hash: _d, ...rest } = u;
-  return rest;
+  const {
+    password_hash: _h,
+    password_salt: _s,
+    last_device_hash: _d,
+    totp_secret: _ts,
+    totp_pending_secret: _tp,
+    ...rest
+  } = u;
+  return {
+    ...rest,
+    totp_enabled: Boolean(u.totp_enabled),
+  };
 }
 
 function generateReferralCode(username: string): string {
@@ -1064,6 +1204,7 @@ function hydratePost(p: StoredPost, viewerId: string | null) {
     is_public_broadcast: p.is_public_broadcast,
     liked_by_me: viewerId ? uniqueLikedIds.includes(viewerId) : false,
     saved_by_me: viewerId ? p.saved_by.includes(viewerId) : false,
+    viewed_by_me: viewerId ? Array.isArray(p.viewed_by) && p.viewed_by.includes(viewerId) : false,
     likers,
     comments: p.comments,
     ads: postAds,
@@ -1177,22 +1318,32 @@ function getSupabaseServerConfig() {
 
 async function sendOtpEmail(
   email: string,
-  code: string
+  code: string,
+  purpose: 'register' | 'reset' = 'register'
 ): Promise<{ provider: 'brevo' | 'fallback_noreply'; delivered: boolean; error?: string }> {
   const today = todayKey();
   const brevoSentToday = db.otp_email_logs.filter(
     (l) => l.sent_date === today && l.provider === 'brevo'
   ).length;
-  const { apiKey: brevoKey, senderEmail, fallbackEmail } = getBrevoConfig();
-  const appBase = cleanEnv(process.env.APP_URL) || 'https://hash3media.app';
+  const { apiKey: brevoKey, senderEmail } = getBrevoConfig();
+  const appBase = cleanEnv(process.env.APP_URL) || 'https://hash3media.ai.studio';
+  const heading = purpose === 'reset' ? 'Reset your password' : 'Verify your email address';
+  const intro =
+    purpose === 'reset'
+      ? 'Enter this 6-digit OTP code to reset your Hash3 Media account password:'
+      : 'Enter this 6-digit verification code to finish creating your Hash3 Media account:';
+  const subject =
+    purpose === 'reset'
+      ? `${code} is your Hash3 Media password reset code`
+      : `${code} is your Hash3 Media verification code`;
   const html = `
     <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #E4E6EB;border-radius:12px;">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;">
         <img src="${appBase}/icon-512.svg" alt="Hash3 Media" width="36" height="36" style="border-radius:8px;" />
         <strong style="font-size:18px;color:#1877F2;">Hash3 Media</strong>
       </div>
-      <h2 style="margin:0 0 8px;color:#050505;font-size:20px;">Verify your email address</h2>
-      <p style="margin:0 0 16px;color:#65676B;font-size:14px;">Enter this 6-digit verification code to finish creating your Hash3 Media account:</p>
+      <h2 style="margin:0 0 8px;color:#050505;font-size:20px;">${heading}</h2>
+      <p style="margin:0 0 16px;color:#65676B;font-size:14px;">${intro}</p>
       <div style="font-size:32px;font-weight:700;letter-spacing:8px;color:#1877F2;background:#E7F3FF;padding:16px;border-radius:10px;text-align:center;">${code}</div>
       <p style="margin:16px 0 0;color:#65676B;font-size:12px;">Sent by Hash3 Media (${senderEmail}). This code expires in 10 minutes.</p>
     </div>
@@ -1235,7 +1386,7 @@ async function sendOtpEmail(
         body: JSON.stringify({
           sender: { name: 'Hash3 Media', email: senderEmail },
           to: [{ email }],
-          subject: `${code} is your Hash3 Media verification code`,
+          subject,
           htmlContent: html,
         }),
       });
@@ -1265,7 +1416,7 @@ async function sendOtpEmail(
   }
 
   // Fallback noreply sender branded as Hash3 Media with App Icon
-  console.log(`[Hash3 Media noreply fallback <${fallbackEmail}>] OTP email queued for ${email}`);
+  console.log(`[Hash3 Media noreply fallback <${senderEmail}>] OTP email queued for ${email}`);
   return { provider: 'fallback_noreply', delivered: false };
 }
 
@@ -1855,6 +2006,7 @@ async function startServer() {
       id: crypto.randomUUID(),
       email,
       code_hash: sha256(`${email}::${code}`),
+      purpose: 'register',
       provider,
       sent_date: todayKey(),
       expires_at: expiresAt,
@@ -1889,7 +2041,13 @@ async function startServer() {
 
     const expectedHash = sha256(`${email}::${code}`);
     const latest = db.otp_email_logs
-      .filter((l) => l.email === email && !l.verified && new Date(l.expires_at).getTime() > Date.now())
+      .filter(
+        (l) =>
+          l.email === email &&
+          (!l.purpose || l.purpose === 'register') &&
+          !l.verified &&
+          new Date(l.expires_at).getTime() > Date.now()
+      )
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
 
     if (!latest || latest.code_hash !== expectedHash) {
@@ -2105,6 +2263,22 @@ async function startServer() {
           existingUser.avatar_url = decoded.picture;
         }
         saveDb();
+        if (existingUser.totp_enabled && existingUser.totp_secret) {
+          const challengeToken = signScopedToken({
+            uid: existingUser.id,
+            purpose: '2fa',
+            exp: Date.now() + 5 * 60 * 1000,
+          });
+          return res.json({
+            requires_2fa: true,
+            challenge_token: challengeToken,
+            user_hint: {
+              full_name: existingUser.full_name,
+              username: existingUser.username,
+              avatar_url: existingUser.avatar_url,
+            },
+          });
+        }
         const token = signToken(existingUser);
         setSessionCookie(req, res, token);
         return res.json({ token, user: publicProfile(existingUser), is_new: false });
@@ -2223,9 +2397,313 @@ async function startServer() {
     }
     user.role = isSuperAdminIdentity(user.email, user.phone) ? 'admin' : 'user';
     saveDb();
+    if (user.totp_enabled && user.totp_secret) {
+      const challengeToken = signScopedToken({
+        uid: user.id,
+        purpose: '2fa',
+        exp: Date.now() + 5 * 60 * 1000,
+      });
+      return res.json({
+        requires_2fa: true,
+        challenge_token: challengeToken,
+        user_hint: {
+          full_name: user.full_name,
+          username: user.username,
+          avatar_url: user.avatar_url,
+        },
+      });
+    }
     const token = signToken(user);
     setSessionCookie(req, res, token);
     res.json({ token, user: publicProfile(user) });
+  });
+
+  app.post('/api/auth/verify-2fa', (req, res) => {
+    const { challenge_token, code } = req.body || {};
+    const parsed = verifyScopedToken(String(challenge_token || ''), '2fa');
+    if (!parsed) {
+      return res.status(401).json({ error: 'Verification session expired. Please log in again.' });
+    }
+    const user = db.users.find((u) => u.id === parsed.uid);
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    if (user.is_blocked) return res.status(403).json({ error: 'This account has been blocked.' });
+    if (!user.totp_enabled || !user.totp_secret) {
+      return res.status(400).json({ error: 'Authenticator is not enabled for this account.' });
+    }
+    if (!verifyTotpCode(user.totp_secret, String(code || ''))) {
+      return res.status(401).json({ error: 'Invalid authenticator code. Check your authenticator app and try again.' });
+    }
+    const token = signToken(user);
+    setSessionCookie(req, res, token);
+    res.json({ token, user: publicProfile(user) });
+  });
+
+  // ---- FORGOT PASSWORD (EMAIL OTP OR PHONE IDENTITY VERIFICATION) ----
+  function findUserForRecovery(identifier: string): StoredUser | undefined {
+    const raw = String(identifier || '').trim();
+    const lower = raw.toLowerCase();
+    const digits = raw.replace(/[^0-9]/g, '');
+    return db.users.find((u) => {
+      if (u.email && u.email.toLowerCase() === lower) return true;
+      if (digits.length >= 7 && u.phone) {
+        const uDigits = u.phone.replace(/[^0-9]/g, '');
+        if (uDigits === digits) return true;
+        if (digits.length >= 9 && uDigits.endsWith(digits.slice(-9))) return true;
+      }
+      return false;
+    });
+  }
+
+  async function verifyRecoveryAvatar(user: StoredUser, avatarDataUrl: string): Promise<boolean> {
+    if (!user.avatar_url || !avatarDataUrl || !avatarDataUrl.startsWith('data:image/')) {
+      return false;
+    }
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(avatarDataUrl);
+    if (!match) return false;
+    const uploadedMime = match[1].toLowerCase();
+    const uploadedB64 = match[2];
+    const uploadedBuf = Buffer.from(uploadedB64, 'base64');
+    if (uploadedBuf.length === 0 || uploadedBuf.length > 8 * 1024 * 1024) return false;
+
+    let storedBuf: Buffer | null = null;
+    let storedMime = 'image/jpeg';
+
+    if (user.avatar_url.startsWith('/media/')) {
+      const relName = path.basename(user.avatar_url);
+      const resolved = path.resolve(UPLOAD_DIR, relName);
+      if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+        storedBuf = fs.readFileSync(resolved);
+        const ext = path.extname(resolved).toLowerCase();
+        if (ext === '.png') storedMime = 'image/png';
+        else if (ext === '.webp') storedMime = 'image/webp';
+      }
+    } else if (/^https:\/\//i.test(user.avatar_url)) {
+      try {
+        const imgResp = await fetch(user.avatar_url);
+        if (imgResp.ok) {
+          const arr = await imgResp.arrayBuffer();
+          if (arr.byteLength > 0 && arr.byteLength <= 8 * 1024 * 1024) {
+            storedBuf = Buffer.from(arr);
+            storedMime = (imgResp.headers.get('content-type') || 'image/jpeg').split(';')[0];
+          }
+        }
+      } catch {
+        // Ignore remote avatar fetch failure
+      }
+    }
+
+    if (!storedBuf) return false;
+    if (crypto.createHash('sha256').update(uploadedBuf).digest('hex') === crypto.createHash('sha256').update(storedBuf).digest('hex')) {
+      return true;
+    }
+
+    if (aiClient) {
+      try {
+        const response = await aiClient.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: 'Compare these two profile images carefully. Are they the same person or the same profile image? Answer strictly YES or NO.',
+                },
+                {
+                  inlineData: { mimeType: storedMime, data: storedBuf.toString('base64') },
+                },
+                {
+                  inlineData: { mimeType: uploadedMime, data: uploadedB64 },
+                },
+              ],
+            },
+          ],
+        });
+        const answer = (response.text || '').trim().toUpperCase();
+        return answer.startsWith('YES');
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  app.post('/api/auth/forgot-password/start', async (req, res) => {
+    const rawIdentifier = String(req.body?.identifier || '').trim();
+    if (!rawIdentifier) {
+      return res.status(400).json({ error: 'Enter your email address or phone number.' });
+    }
+    const user = findUserForRecovery(rawIdentifier);
+    if (!user) {
+      return res.status(404).json({ error: 'No account found with that email address or phone number.' });
+    }
+
+    const isEmailInput = rawIdentifier.includes('@') && Boolean(user.email);
+    if (isEmailInput && user.email) {
+      const code = String(crypto.randomInt(100000, 1000000));
+      const { provider, delivered, error: deliveryError } = await sendOtpEmail(user.email, code, 'reset');
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      db.otp_email_logs.push({
+        id: crypto.randomUUID(),
+        email: user.email.toLowerCase(),
+        code_hash: sha256(`reset::${user.email.toLowerCase()}::${code}`),
+        purpose: 'reset',
+        provider,
+        sent_date: todayKey(),
+        expires_at: expiresAt,
+        verified: false,
+        created_at: now,
+      });
+      saveDb();
+      return res.json({
+        method: 'email',
+        target_hint: maskEmailAddress(user.email),
+        delivered,
+        ...(delivered
+          ? {}
+          : {
+              preview_hint:
+                deliveryError || 'Email OTP delivery requires BREVO_API_KEY in server Secrets.',
+            }),
+      });
+    }
+
+    if (!user.phone) {
+      return res.status(400).json({ error: 'Please enter the email address linked to your account.' });
+    }
+
+    return res.json({
+      method: 'phone',
+      target_hint: maskPhoneNumber(user.phone),
+      has_avatar: Boolean(user.avatar_url),
+      has_totp: Boolean(user.totp_enabled && user.totp_secret),
+    });
+  });
+
+  app.post('/api/auth/forgot-password/reset-email', (req, res) => {
+    const { identifier, code, new_password } = req.body || {};
+    const user = findUserForRecovery(String(identifier || ''));
+    if (!user || !user.email) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+    const cleanCode = String(code || '').trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return res.status(400).json({ error: 'Enter the 6-digit OTP code from your email.' });
+    }
+    if (!new_password || String(new_password).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+
+    const emailLower = user.email.toLowerCase();
+    const expectedHash = sha256(`reset::${emailLower}::${cleanCode}`);
+    const latest = db.otp_email_logs
+      .filter(
+        (l) =>
+          l.email === emailLower &&
+          l.purpose === 'reset' &&
+          !l.verified &&
+          new Date(l.expires_at).getTime() > Date.now()
+      )
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
+
+    if (!latest || latest.code_hash !== expectedHash) {
+      return res.status(400).json({ error: 'Invalid or expired OTP code.' });
+    }
+
+    latest.verified = true;
+    const { salt, hash } = hashPassword(String(new_password));
+    user.password_salt = salt;
+    user.password_hash = hash;
+    saveDb();
+    res.json({ success: true });
+  });
+
+  app.post('/api/auth/forgot-password/verify-phone', async (req, res) => {
+    const { identifier, first_name, last_name, avatar_data_url, followers_count, totp_code } = req.body || {};
+    const user = findUserForRecovery(String(identifier || ''));
+    if (!user || !user.phone) {
+      return res.status(404).json({ error: 'Account not found for that phone number.' });
+    }
+
+    const fName = String(first_name || '').trim().toLowerCase();
+    const lName = String(last_name || '').trim().toLowerCase();
+    if (!fName || !lName) {
+      return res.status(400).json({ error: 'Enter your First Name and Last Name.' });
+    }
+    if (fName !== user.first_name.trim().toLowerCase() || lName !== user.last_name.trim().toLowerCase()) {
+      return res.status(400).json({ error: 'First Name or Last Name does not match this account.' });
+    }
+
+    const hasAvatar = Boolean(user.avatar_url);
+    const hasTotp = Boolean(user.totp_enabled && user.totp_secret);
+
+    let pictureMatched = false;
+    if (typeof avatar_data_url === 'string' && avatar_data_url.startsWith('data:image/') && hasAvatar) {
+      pictureMatched = await verifyRecoveryAvatar(user, avatar_data_url);
+    }
+
+    if (pictureMatched) {
+      const resetToken = signScopedToken({
+        uid: user.id,
+        purpose: 'pw_reset',
+        exp: Date.now() + 10 * 60 * 1000,
+      });
+      return res.json({ verified: true, reset_token: resetToken });
+    }
+
+    const hasFollowersInput = followers_count !== undefined && followers_count !== null && String(followers_count).trim() !== '';
+    if (!hasFollowersInput) {
+      return res.json({
+        verified: false,
+        require_extra_verification: true,
+        has_totp: hasTotp,
+        message: hasAvatar
+          ? hasTotp
+            ? 'We could not confirm that profile photo automatically. Please enter your followers count and authenticator code to verify.'
+            : 'We could not confirm that profile photo automatically. Please enter your followers count to verify.'
+          : hasTotp
+          ? 'No profile photo is saved on this account yet. Enter your followers count and authenticator code to verify.'
+          : 'No profile photo is saved on this account yet. Enter your followers count to verify.',
+      });
+    }
+
+    const parsedFollowers = Number(followers_count);
+    const expectedFollowers = Number(user.followers_count || 0);
+    const followersMatch =
+      Number.isFinite(parsedFollowers) &&
+      (expectedFollowers === 0 ? parsedFollowers === 0 : Math.abs(parsedFollowers - expectedFollowers) <= 1);
+    if (!followersMatch) {
+      return res.status(400).json({ error: 'Followers count does not match this account.' });
+    }
+
+    if (hasTotp && !verifyTotpCode(user.totp_secret, String(totp_code || ''))) {
+      return res.status(401).json({ error: 'Invalid authenticator code.' });
+    }
+
+    const resetToken = signScopedToken({
+      uid: user.id,
+      purpose: 'pw_reset',
+      exp: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({ verified: true, reset_token: resetToken });
+  });
+
+  app.post('/api/auth/forgot-password/complete', (req, res) => {
+    const { reset_token, new_password } = req.body || {};
+    const parsed = verifyScopedToken(String(reset_token || ''), 'pw_reset');
+    if (!parsed) {
+      return res.status(401).json({ error: 'Password reset session expired. Please verify again.' });
+    }
+    if (!new_password || String(new_password).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    const user = db.users.find((u) => u.id === parsed.uid);
+    if (!user) return res.status(404).json({ error: 'Account not found.' });
+    const { salt, hash } = hashPassword(String(new_password));
+    user.password_salt = salt;
+    user.password_hash = hash;
+    saveDb();
+    res.json({ success: true });
   });
 
   app.post('/api/auth/logout', (req, res) => {
@@ -2310,15 +2788,15 @@ async function startServer() {
     requireAuth,
     express.raw({
       type: ['image/*', 'video/*', 'audio/*', 'application/octet-stream'],
-      limit: '16mb',
+      limit: '28mb',
     }),
     (req, res) => {
       const buf = req.body as Buffer;
       if (!Buffer.isBuffer(buf) || buf.length === 0) {
         return res.status(400).json({ error: 'Empty upload file.' });
       }
-      if (buf.length > 16 * 1024 * 1024) {
-        return res.status(400).json({ error: 'Max file size is 16 MB.' });
+      if (buf.length > 28 * 1024 * 1024) {
+        return res.status(400).json({ error: 'Max file size is 28 MB.' });
       }
       const kind = String(req.headers['x-upload-kind'] || '').toLowerCase();
       let rawMime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -2413,6 +2891,49 @@ async function startServer() {
     user.password_hash = hash;
     saveDb();
     res.json({ success: true });
+  });
+
+  app.post('/api/profile/2fa/setup', requireAuth, async (req, res) => {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const secret = generateBase32Secret(20);
+    user.totp_pending_secret = secret;
+    saveDb();
+    const label = encodeURIComponent(user.email || user.phone || user.username);
+    const otpauthUri = `otpauth://totp/Hash3%20Media:${label}?secret=${secret}&issuer=Hash3%20Media&algorithm=SHA1&digits=6&period=30`;
+    const qrDataUrl = await QRCode.toDataURL(otpauthUri, { width: 220, margin: 2 });
+    res.json({ secret, otpauth_uri: otpauthUri, qr_data_url: qrDataUrl });
+  });
+
+  app.post('/api/profile/2fa/enable', requireAuth, (req, res) => {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const code = String(req.body?.code || '').trim();
+    if (!user.totp_pending_secret) {
+      return res.status(400).json({ error: 'Tap "Set Up Authenticator" first to generate a key.' });
+    }
+    if (!verifyTotpCode(user.totp_pending_secret, code)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code. Check your app and try again.' });
+    }
+    user.totp_secret = user.totp_pending_secret;
+    user.totp_pending_secret = null;
+    user.totp_enabled = true;
+    saveDb();
+    res.json({ user: publicProfile(user) });
+  });
+
+  app.post('/api/profile/2fa/disable', requireAuth, (req, res) => {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const code = String(req.body?.code || '').trim();
+    if (!user.totp_enabled || !user.totp_secret) {
+      return res.status(400).json({ error: 'Authenticator is already disabled.' });
+    }
+    if (!verifyTotpCode(user.totp_secret, code)) {
+      return res.status(400).json({ error: 'Enter a valid 6-digit code from your authenticator app to disable.' });
+    }
+    user.totp_enabled = false;
+    user.totp_secret = null;
+    user.totp_pending_secret = null;
+    saveDb();
+    res.json({ user: publicProfile(user) });
   });
 
   app.post('/api/profile/share-wifi', requireAuth, (req, res) => {
@@ -2513,33 +3034,58 @@ async function startServer() {
     return db.referrals.some((r) => r.referred_id === viewerId && r.referrer_id === authorId);
   }
 
+  // Helper: strict visibility check shared by feed listing and single-post view tracking
+  function canViewerAccessPost(viewer: StoredUser, p: StoredPost): boolean {
+    if (p.source_type === 'channel' && p.source_id) {
+      const ch = db.channels.find((c) => c.id === p.source_id);
+      if (!ch || ch.is_blocked) return false;
+      return true;
+    }
+    if (p.source_type === 'group' && p.source_id) {
+      const grp = db.groups.find((g) => g.id === p.source_id);
+      if (!grp || grp.is_blocked) return false;
+      if (grp.privacy === 'private') {
+        return grp.owner_id === viewer.id || grp.members.includes(viewer.id);
+      }
+      return true;
+    }
+    const vis = p.visibility || 'public';
+    if (vis === 'public' || p.is_public_broadcast || p.feed_type === 'announcement') return true;
+    return isFollowerOfAuthor(viewer.id, p.author_id);
+  }
+
+  function comparePostsNewestFirst(a: StoredPost, b: StoredPost): number {
+    const diff = (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    if (diff !== 0) return diff;
+    return b.id.localeCompare(a.id);
+  }
+
+  function isOlderThanCursor(p: StoredPost, cursorTs: number, cursorId: string): boolean {
+    const ts = Date.parse(p.created_at) || 0;
+    if (ts < cursorTs) return true;
+    if (ts === cursorTs && p.id.localeCompare(cursorId) < 0) return true;
+    return false;
+  }
+
   // ---- POSTS ----
   app.get('/api/posts', requireAuth, (req, res) => {
     const user = (req as express.Request & { authUser: StoredUser }).authUser;
     const feed = String(req.query.feed || 'home');
-    const isSuper = user.role === 'admin' && isSuperAdminIdentity(user.email, user.phone);
+    const isVideoFeed = feed === 'video' || feed === 'reel';
+
     let list = db.posts.filter((p) => {
       if (p.media_url && !mediaFileExists(p.media_url)) return false;
-      if (p.source_type === 'channel' && p.source_id) {
-        const ch = db.channels.find((c) => c.id === p.source_id);
-        if (!ch || ch.is_blocked) return false;
-        return true;
-      }
-      if (p.source_type === 'group' && p.source_id) {
-        const grp = db.groups.find((g) => g.id === p.source_id);
-        if (!grp || grp.is_blocked) return false;
-        if (grp.privacy === 'private') {
-          return isSuper || grp.owner_id === user.id || grp.members.includes(user.id);
-        }
-        return true;
-      }
-      const vis = p.visibility || 'public';
-      if (vis === 'public') return true;
-      if (isSuper) return true;
-      return isFollowerOfAuthor(user.id, p.author_id);
+      return canViewerAccessPost(user, p);
     });
-    if (feed === 'video' || feed === 'reel') {
-      list = list.filter((p) => p.media_type === 'reel' || p.feed_type === 'reel');
+
+    if (isVideoFeed) {
+      list = list.filter(
+        (p) =>
+          p.media_type === 'video' ||
+          p.media_type === 'reel' ||
+          p.feed_type === 'video' ||
+          p.feed_type === 'reel'
+      );
     } else if (feed === 'home') {
       list = list.filter(
         (p) =>
@@ -2557,8 +3103,117 @@ async function startServer() {
           (!p.source_type || p.source_type === 'user')
       );
     }
-    list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-    res.json({ posts: list.map((p) => hydratePost(p, user.id)) });
+
+    const totalCount = list.length;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : NaN;
+    const hasLimit = Number.isFinite(rawLimit) && rawLimit > 0;
+    const pageLimit = hasLimit ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 0;
+    const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : '';
+
+    if (isVideoFeed) {
+      const unwatched = list
+        .filter((p) => !Array.isArray(p.viewed_by) || !p.viewed_by.includes(user.id))
+        .sort(comparePostsNewestFirst);
+      const viewed = list
+        .filter((p) => Array.isArray(p.viewed_by) && p.viewed_by.includes(user.id))
+        .sort(comparePostsNewestFirst);
+
+      if (!hasLimit) {
+        const ordered = [...unwatched, ...viewed];
+        return res.json({
+          posts: ordered.map((p) => hydratePost(p, user.id)),
+          next_cursor: null,
+          has_more: false,
+          total_count: totalCount,
+        });
+      }
+
+      let cursorBucket: 'u' | 'v' | null = null;
+      let cursorTs = 0;
+      let cursorId = '';
+      if (rawCursor) {
+        const match = rawCursor.match(/^([uv]):(\d+):(.+)$/);
+        if (match) {
+          cursorBucket = match[1] as 'u' | 'v';
+          cursorTs = Number(match[2]);
+          cursorId = match[3];
+        }
+      }
+
+      const pageItems: Array<{ post: StoredPost; bucket: 'u' | 'v' }> = [];
+      let remainingUnwatched: StoredPost[] = [];
+      let remainingViewed: StoredPost[] = [];
+
+      if (cursorBucket === 'v') {
+        const eligibleViewed = viewed.filter((p) => isOlderThanCursor(p, cursorTs, cursorId));
+        const slice = eligibleViewed.slice(0, pageLimit);
+        slice.forEach((post) => pageItems.push({ post, bucket: 'v' }));
+        remainingViewed = eligibleViewed.slice(pageLimit);
+      } else {
+        const eligibleUnwatched =
+          cursorBucket === 'u'
+            ? unwatched.filter((p) => isOlderThanCursor(p, cursorTs, cursorId))
+            : unwatched;
+        const uSlice = eligibleUnwatched.slice(0, pageLimit);
+        uSlice.forEach((post) => pageItems.push({ post, bucket: 'u' }));
+        remainingUnwatched = eligibleUnwatched.slice(uSlice.length);
+
+        const needed = pageLimit - pageItems.length;
+        if (needed > 0) {
+          const vSlice = viewed.slice(0, needed);
+          vSlice.forEach((post) => pageItems.push({ post, bucket: 'v' }));
+          remainingViewed = viewed.slice(vSlice.length);
+        } else {
+          remainingViewed = viewed;
+        }
+      }
+
+      const hasMore = remainingUnwatched.length > 0 || remainingViewed.length > 0;
+      const lastEntry = pageItems[pageItems.length - 1];
+      const nextCursor =
+        hasMore && lastEntry
+          ? `${lastEntry.bucket}:${Date.parse(lastEntry.post.created_at) || 0}:${lastEntry.post.id}`
+          : null;
+
+      return res.json({
+        posts: pageItems.map((entry) => hydratePost(entry.post, user.id)),
+        next_cursor: nextCursor,
+        has_more: hasMore,
+        total_count: totalCount,
+      });
+    }
+
+    list.sort(comparePostsNewestFirst);
+    if (!hasLimit) {
+      return res.json({
+        posts: list.map((p) => hydratePost(p, user.id)),
+        next_cursor: null,
+        has_more: false,
+        total_count: totalCount,
+      });
+    }
+
+    let eligible = list;
+    if (rawCursor) {
+      const match = rawCursor.match(/^c:(\d+):(.+)$/);
+      if (match) {
+        const cursorTs = Number(match[1]);
+        const cursorId = match[2];
+        eligible = list.filter((p) => isOlderThanCursor(p, cursorTs, cursorId));
+      }
+    }
+    const pageSlice = eligible.slice(0, pageLimit);
+    const hasMore = eligible.length > pageSlice.length;
+    const lastPost = pageSlice[pageSlice.length - 1];
+    const nextCursor =
+      hasMore && lastPost ? `c:${Date.parse(lastPost.created_at) || 0}:${lastPost.id}` : null;
+
+    res.json({
+      posts: pageSlice.map((p) => hydratePost(p, user.id)),
+      next_cursor: nextCursor,
+      has_more: hasMore,
+      total_count: totalCount,
+    });
   });
 
   app.post('/api/posts', requireAuth, (req, res) => {
@@ -2583,7 +3238,11 @@ async function startServer() {
     const allowedMedia = ['text', 'photo', 'video', 'reel'];
     const finalFeed = allowedFeeds.includes(feed_type) ? feed_type : 'home';
     const resolvedVis =
-      visibility === 'followers' || visibility === 'public'
+      user.role === 'admin'
+        ? visibility === 'followers'
+          ? 'followers'
+          : 'public'
+        : visibility === 'followers' || visibility === 'public'
         ? visibility
         : user.default_post_visibility || 'public';
     const finalVisibility: 'public' | 'followers' = resolvedVis === 'followers' ? 'followers' : 'public';
@@ -2602,6 +3261,7 @@ async function startServer() {
       is_public_broadcast: user.role === 'admin' && finalFeed === 'announcement',
       liked_by: [],
       saved_by: [],
+      viewed_by: [],
       comments: [],
       created_at: new Date().toISOString(),
     };
@@ -2676,6 +3336,26 @@ async function startServer() {
     else post.saved_by.push(user.id);
     saveDb();
     res.json({ post: hydratePost(post, user.id) });
+  });
+
+  app.post('/api/posts/:id/view', requireAuth, (req, res) => {
+    const user = (req as express.Request & { authUser: StoredUser }).authUser;
+    const post = db.posts.find((p) => p.id === req.params.id);
+    if (!post || !canViewerAccessPost(user, post)) {
+      return res.status(404).json({ error: 'Post not found.' });
+    }
+    if (!Array.isArray(post.viewed_by)) {
+      post.viewed_by = [];
+    }
+    if (!post.viewed_by.includes(user.id)) {
+      post.viewed_by.push(user.id);
+      if (post.viewed_by.length > 2000) {
+        post.viewed_by = post.viewed_by.slice(-2000);
+      }
+      post.views_count = (post.views_count || 0) + 1;
+      saveDb();
+    }
+    res.json({ ok: true, views_count: post.views_count, viewed_by_me: true });
   });
 
   // ---- STATUSES / STORIES (24-HOUR, SEPARATE FROM POSTS) ----
@@ -3308,6 +3988,18 @@ async function startServer() {
         : 'text';
     if (!receiver_id || (!cleanBody && !validMediaUrl)) {
       return res.status(400).json({ error: 'Message cannot be empty.' });
+    }
+
+    const friendship = db.friendships.find(
+      (f) =>
+        (f.requester_id === user.id && f.addressee_id === receiver_id) ||
+        (f.requester_id === receiver_id && f.addressee_id === user.id)
+    );
+    if (!friendship || friendship.status === 'declined') {
+      return res.status(403).json({ error: 'Add this person as a friend first to send a message.' });
+    }
+    if (friendship.status === 'pending' && friendship.addressee_id === user.id) {
+      return res.status(403).json({ error: 'Accept this friend request before replying.' });
     }
     const msg: StoredMessage = {
       id: crypto.randomUUID(),
@@ -4136,6 +4828,147 @@ async function startServer() {
     sameSite: 'none' as const,
     path: '/auth/callback',
   };
+  // ---- ADMIN 10 AUTO ACCOUNTS & BULK VIDEO PUBLISHING (UP TO 300 VIDEOS) ----
+  app.get('/api/admin/auto-accounts', requireAdmin, (_req, res) => {
+    const accounts = getAutoAccountUsers().map((u) => ({
+      ...publicProfile(u),
+      posts_count: db.posts.filter((p) => p.author_id === u.id).length,
+    }));
+    res.json({ accounts });
+  });
+
+  app.post('/api/admin/auto-accounts/login', requireAdmin, (req, res) => {
+    const accountId = String(req.body?.account_id || '').trim();
+    const target = getAutoAccountUsers().find((u) => u.id === accountId);
+    if (!target) {
+      return res.status(404).json({ error: 'Auto account not found.' });
+    }
+    const token = signToken(target);
+    setSessionCookie(req, res, token);
+    res.json({ token, user: publicProfile(target) });
+  });
+
+  app.post('/api/admin/auto-accounts/post', requireAdmin, (req, res) => {
+    const {
+      account_id,
+      feed_type = 'home',
+      media_type = 'text',
+      caption = '',
+      media_url,
+    } = req.body || {};
+    const target = getAutoAccountUsers().find((u) => u.id === String(account_id || '').trim());
+    if (!target) {
+      return res.status(404).json({ error: 'Selected auto account not found.' });
+    }
+
+    let cleanMediaUrl: string | null = null;
+    if (media_url !== undefined && media_url !== null && String(media_url).trim() !== '') {
+      const rawUrl = String(media_url).trim();
+      if (!rawUrl.startsWith('/media/')) {
+        return res.status(400).json({ error: 'Only uploaded media files from device are allowed.' });
+      }
+      cleanMediaUrl = rawUrl;
+    }
+    if (!String(caption).trim() && !cleanMediaUrl) {
+      return res.status(400).json({ error: 'Enter a caption or upload a photo/video.' });
+    }
+
+    const allowedFeeds = ['home', 'video', 'reel'];
+    const allowedMedia = ['text', 'photo', 'video', 'reel'];
+    const post: StoredPost = {
+      id: crypto.randomUUID(),
+      author_id: target.id,
+      feed_type: allowedFeeds.includes(feed_type) ? feed_type : 'home',
+      media_type: allowedMedia.includes(media_type) ? media_type : cleanMediaUrl ? 'video' : 'text',
+      visibility: 'public',
+      caption: String(caption).trim().slice(0, 2000),
+      media_url: cleanMediaUrl,
+      views_count: 1,
+      likes_count: 0,
+      comments_count: 0,
+      shares_count: 0,
+      is_public_broadcast: false,
+      liked_by: [],
+      saved_by: [],
+      viewed_by: [],
+      comments: [],
+      created_at: new Date().toISOString(),
+    };
+    db.posts.push(post);
+    saveDb();
+    res.status(201).json({ post: hydratePost(post, target.id) });
+  });
+
+  app.post('/api/admin/auto-accounts/bulk-post', requireAdmin, (req, res) => {
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ error: 'Provide at least 1 video post item.' });
+    }
+    if (rawItems.length > 300) {
+      return res.status(400).json({ error: 'Maximum 300 videos allowed per bulk batch.' });
+    }
+
+    const autoMap = new Map(getAutoAccountUsers().map((u) => [u.id, u]));
+    const allowedFeeds = new Set(['home', 'video', 'reel']);
+    const allowedMedia = new Set(['video', 'reel', 'photo', 'text']);
+    const createdPosts: ReturnType<typeof hydratePost>[] = [];
+    const baseMs = Date.now();
+
+    for (let i = 0; i < rawItems.length; i++) {
+      const item = rawItems[i] as {
+        account_id?: string;
+        media_url?: string;
+        caption?: string;
+        feed_type?: string;
+        media_type?: string;
+      };
+      const account = autoMap.get(String(item?.account_id || '').trim());
+      if (!account) {
+        return res.status(400).json({ error: `Invalid auto account on item #${i + 1}.` });
+      }
+      const mediaUrl = String(item?.media_url || '').trim();
+      if (!mediaUrl.startsWith('/media/') || mediaUrl.includes('..')) {
+        return res.status(400).json({ error: `Missing uploaded media file on item #${i + 1}.` });
+      }
+      const feedType = allowedFeeds.has(String(item?.feed_type))
+        ? (item.feed_type as 'home' | 'video' | 'reel')
+        : 'video';
+      const mediaType = allowedMedia.has(String(item?.media_type))
+        ? (item.media_type as 'video' | 'reel' | 'photo' | 'text')
+        : feedType === 'reel'
+        ? 'reel'
+        : 'video';
+
+      const post: StoredPost = {
+        id: crypto.randomUUID(),
+        author_id: account.id,
+        feed_type: feedType,
+        media_type: mediaType,
+        visibility: 'public',
+        caption: String(item?.caption || '').trim().slice(0, 2000),
+        media_url: mediaUrl,
+        views_count: 1,
+        likes_count: 0,
+        comments_count: 0,
+        shares_count: 0,
+        is_public_broadcast: false,
+        liked_by: [],
+        saved_by: [],
+        viewed_by: [],
+        comments: [],
+        created_at: new Date(baseMs + i * 250).toISOString(),
+      };
+      db.posts.push(post);
+      createdPosts.push(hydratePost(post, account.id));
+    }
+
+    saveDb();
+    res.status(201).json({
+      created_count: createdPosts.length,
+      posts: createdPosts,
+    });
+  });
+
   const GITLAB_SESSION_COOKIE_OPTIONS = {
     httpOnly: true,
     secure: true,
@@ -4848,6 +5681,399 @@ async function startServer() {
       res.send(apkBuffer);
     } catch {
       res.status(500).json({ error: 'Failed to download APK artifact from GitLab.' });
+    }
+  });
+
+  // ---- BITRISE CI/CD APK BUILDER ----
+  const BITRISE_API_BASE = 'https://api.bitrise.io/v0.1';
+  const bitriseSourceBundles = ((
+    globalThis as typeof globalThis & {
+      __bitriseSourceBundles?: Map<string, { files: GitLabCommitFile[]; expiresAt: number }>;
+    }
+  ).__bitriseSourceBundles ??= new Map());
+
+  async function bitriseApiFetch(token: string, apiPath: string, init: RequestInit = {}) {
+    return fetch(`${BITRISE_API_BASE}${apiPath}`, {
+      ...init,
+      headers: {
+        Authorization: token,
+        Accept: 'application/json',
+        ...((init.headers as Record<string, string>) || {}),
+      },
+    });
+  }
+
+  app.get('/api/bitrise/source-bundle/:bundleToken', (req, res) => {
+    const bundleToken = String(req.params.bundleToken || '').trim();
+    const entry = bitriseSourceBundles.get(bundleToken);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      bitriseSourceBundles.delete(bundleToken);
+      return res.status(404).json({ error: 'Bundle not found or expired.' });
+    }
+    bitriseSourceBundles.delete(bundleToken);
+    res.json({ files: entry.files });
+  });
+
+  app.get('/api/bitrise/status', requireAdmin, async (_req, res) => {
+    const token = process.env['BITRISE_API_TOKEN']?.trim();
+    if (!token) {
+      return res.json({
+        configured: false,
+        connected: false,
+        user: null,
+        apps: [],
+        error: null,
+      });
+    }
+
+    try {
+      const [meRes, appsRes] = await Promise.all([
+        bitriseApiFetch(token, '/me'),
+        bitriseApiFetch(token, '/apps?sort_by=last_build_at&limit=50'),
+      ]);
+
+      if (meRes.status === 401 || meRes.status === 403) {
+        return res.json({
+          configured: true,
+          connected: false,
+          user: null,
+          apps: [],
+          error:
+            'BITRISE_API_TOKEN was rejected by Bitrise. Generate a Personal Access Token in Bitrise Account Settings -> Security and save it in Settings > Secrets.',
+        });
+      }
+
+      if (!meRes.ok) {
+        return res.json({
+          configured: true,
+          connected: false,
+          user: null,
+          apps: [],
+          error: `Bitrise API returned HTTP ${meRes.status}.`,
+        });
+      }
+
+      const mePayload = (await meRes.json()) as {
+        data?: {
+          username?: string;
+          email?: string;
+          slug?: string;
+          avatar_url?: string;
+        };
+      };
+      const appsPayload = appsRes.ok
+        ? ((await appsRes.json()) as {
+            data?: Array<{
+              slug: string;
+              title: string;
+              repo_url?: string;
+              repo_owner?: string;
+              repo_slug?: string;
+              provider?: string;
+              project_type?: string;
+              is_disabled?: boolean;
+              is_public?: boolean;
+            }>;
+          })
+        : { data: [] };
+
+      return res.json({
+        configured: true,
+        connected: true,
+        user: mePayload.data
+          ? {
+              username: mePayload.data.username || '',
+              email: mePayload.data.email || '',
+              slug: mePayload.data.slug || '',
+              avatar_url: mePayload.data.avatar_url || '',
+            }
+          : null,
+        apps: (appsPayload.data || []).map((a) => ({
+          slug: a.slug,
+          title: a.title,
+          repo_url: a.repo_url || '',
+          repo_owner: a.repo_owner || '',
+          repo_slug: a.repo_slug || '',
+          provider: a.provider || '',
+          project_type: a.project_type || '',
+          is_disabled: Boolean(a.is_disabled),
+          is_public: Boolean(a.is_public),
+        })),
+        error: null,
+      });
+    } catch {
+      return res.json({
+        configured: true,
+        connected: false,
+        user: null,
+        apps: [],
+        error: 'Network error while reaching Bitrise API.',
+      });
+    }
+  });
+
+  app.post('/api/bitrise/build', requireAdmin, async (req, res) => {
+    const reqOrigin = req.headers.origin;
+    const isBitriseOriginAllowed =
+      isAllowedRequestOrigin(reqOrigin) || reqOrigin === 'https://hash3media.ai.studio';
+    if (!isBitriseOriginAllowed) {
+      return res.status(403).json({ error: 'Invalid request origin.' });
+    }
+    const token = process.env['BITRISE_API_TOKEN']?.trim();
+    if (!token) {
+      return res.status(500).json({
+        error: 'BITRISE_API_TOKEN is not set. Add it in AI Studio Settings > Secrets first.',
+      });
+    }
+
+    const body = (req.body || {}) as {
+      appSlug?: string;
+      branch?: string;
+      workflowId?: string;
+      syncYml?: boolean;
+    };
+    const appSlug = typeof body.appSlug === 'string' ? body.appSlug.trim() : '';
+    if (!appSlug || !/^[A-Za-z0-9._-]+$/.test(appSlug)) {
+      return res.status(400).json({ error: 'Select a valid Bitrise app first.' });
+    }
+
+    const targetBranch = (typeof body.branch === 'string' ? body.branch.trim() : '') || 'main';
+    const targetWorkflow =
+      (typeof body.workflowId === 'string' ? body.workflowId.trim() : '') || 'primary';
+    const shouldSyncYml = body.syncYml !== false;
+    const encodedAppSlug = encodeURIComponent(appSlug);
+
+    try {
+      let ymlSynced = false;
+      let ymlNote = '';
+      if (shouldSyncYml) {
+        const bitriseYmlPath = path.resolve(process.cwd(), 'bitrise.yml');
+        if (fs.existsSync(bitriseYmlPath)) {
+          const ymlContent = fs.readFileSync(bitriseYmlPath, 'utf8');
+          const ymlRes = await fetch(`${BITRISE_API_BASE}/apps/${encodedAppSlug}/bitrise.yml`, {
+            method: 'POST',
+            headers: {
+              Authorization: token,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              app_config_datastore_yaml: ymlContent,
+            }),
+          });
+          if (!ymlRes.ok) {
+            const rawErr = await ymlRes.text();
+            let errDetail = '';
+            try {
+              const parsed = JSON.parse(rawErr) as {
+                message?: string;
+                error_msg?: string;
+                error?: string;
+              };
+              errDetail = parsed.error_msg || parsed.message || parsed.error || rawErr;
+            } catch {
+              errDetail = rawErr;
+            }
+            const storedInRepo = /repository|git|readonly|read-only|cannot modify/i.test(errDetail);
+            if (!storedInRepo) {
+              return res.status(400).json({
+                error: `Bitrise could not update bitrise.yml (HTTP ${ymlRes.status}): ${errDetail.slice(0, 260) || 'Check permissions or uncheck Sync bitrise.yml.'}`,
+              });
+            }
+            ymlNote = 'Using repository bitrise.yml.';
+          } else {
+            ymlSynced = true;
+          }
+        }
+      }
+
+      const appBase = (process.env['APP_URL'] || '').replace(/\/+$/, '');
+      const bundleHost =
+        reqOrigin === 'https://hash3media.ai.studio'
+          ? 'https://hash3media.ai.studio'
+          : appBase && appBase.startsWith('https://') && !appBase.includes('ais-dev-')
+          ? appBase
+          : '';
+      const buildEnvironments: Array<{ mapped_to: string; value: string; is_expand: boolean }> = [
+        { mapped_to: 'VITE_API_BASE_URL', value: 'https://hash3media.ai.studio', is_expand: false },
+        { mapped_to: 'VITE_IS_APK', value: 'true', is_expand: false },
+      ];
+
+      if (bundleHost) {
+        const now = Date.now();
+        for (const [k, v] of bitriseSourceBundles.entries()) {
+          if (v.expiresAt <= now) bitriseSourceBundles.delete(k);
+        }
+        while (bitriseSourceBundles.size >= 20) {
+          const oldest = bitriseSourceBundles.keys().next().value;
+          if (!oldest) break;
+          bitriseSourceBundles.delete(oldest);
+        }
+        const bundleToken = crypto.randomBytes(24).toString('hex');
+        bitriseSourceBundles.set(bundleToken, {
+          files: collectWorkspaceFilesForGitLab(),
+          expiresAt: now + 25 * 60 * 1000,
+        });
+        buildEnvironments.push({
+          mapped_to: 'HASH3_SOURCE_BUNDLE_URL',
+          value: `${bundleHost}/api/bitrise/source-bundle/${bundleToken}`,
+          is_expand: false,
+        });
+      }
+
+      const trigRes = await bitriseApiFetch(token, `/apps/${encodedAppSlug}/builds`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hook_info: { type: 'bitrise' },
+          build_params: {
+            branch: targetBranch,
+            workflow_id: targetWorkflow,
+            commit_message: 'Build Hash3 Media Android APK from Admin Panel',
+            environments: buildEnvironments,
+          },
+        }),
+      });
+      const trigData = (await trigRes.json().catch(() => ({}))) as {
+        status?: string;
+        message?: string;
+        error_msg?: string;
+        build_slug?: string;
+        build_number?: number;
+        build_url?: string;
+      };
+
+      if (!trigRes.ok || !trigData.build_slug) {
+        return res.status(400).json({
+          error:
+            trigData.error_msg ||
+            trigData.message ||
+            `Bitrise rejected the build trigger (HTTP ${trigRes.status}). Verify the branch name "${targetBranch}" and workflow "${targetWorkflow}" exist on this app.`,
+        });
+      }
+
+      return res.json({
+        app_slug: appSlug,
+        build_slug: trigData.build_slug,
+        build_number: trigData.build_number ?? null,
+        build_url:
+          trigData.build_url || `https://app.bitrise.io/build/${encodeURIComponent(trigData.build_slug)}`,
+        branch: targetBranch,
+        workflow_id: targetWorkflow,
+        status: 0,
+        status_text: 'in-progress',
+        yml_synced: ymlSynced,
+        note: ymlNote,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Failed to trigger Android APK build on Bitrise.' });
+    }
+  });
+
+  app.get('/api/bitrise/build/:appSlug/:buildSlug', requireAdmin, async (req, res) => {
+    const token = process.env['BITRISE_API_TOKEN']?.trim();
+    if (!token) {
+      return res.status(500).json({ error: 'BITRISE_API_TOKEN is not configured.' });
+    }
+    const appSlug = encodeURIComponent(String(req.params.appSlug || '').trim());
+    const buildSlug = encodeURIComponent(String(req.params.buildSlug || '').trim());
+
+    try {
+      const [buildRes, artifactsRes] = await Promise.all([
+        bitriseApiFetch(token, `/apps/${appSlug}/builds/${buildSlug}`),
+        bitriseApiFetch(token, `/apps/${appSlug}/builds/${buildSlug}/artifacts`),
+      ]);
+      if (!buildRes.ok) {
+        return res.status(400).json({ error: 'Could not load Bitrise build status.' });
+      }
+      const buildJson = (await buildRes.json()) as {
+        data?: {
+          slug: string;
+          build_number?: number;
+          status: number;
+          status_text?: string;
+          branch?: string;
+          triggered_workflow?: string;
+          finished_at?: string | null;
+          abort_reason?: string | null;
+        };
+      };
+      const artifactsJson = artifactsRes.ok
+        ? ((await artifactsRes.json()) as {
+            data?: Array<{
+              slug: string;
+              title: string;
+              artifact_type?: string;
+              file_size_bytes?: number;
+            }>;
+          })
+        : { data: [] };
+
+      const artifacts = artifactsJson.data || [];
+      const apkArtifact =
+        artifacts.find((a) => a.title?.toLowerCase() === 'hash3-media.apk') ||
+        artifacts.find((a) => a.title?.toLowerCase().endsWith('.apk')) ||
+        artifacts.find((a) => a.artifact_type === 'android-apk') ||
+        null;
+
+      return res.json({
+        build: {
+          slug: buildJson.data?.slug || String(req.params.buildSlug),
+          build_number: buildJson.data?.build_number ?? null,
+          status: typeof buildJson.data?.status === 'number' ? buildJson.data.status : 0,
+          status_text: buildJson.data?.status_text || 'in-progress',
+          branch: buildJson.data?.branch || '',
+          triggered_workflow: buildJson.data?.triggered_workflow || '',
+          finished_at: buildJson.data?.finished_at || null,
+          abort_reason: buildJson.data?.abort_reason || null,
+        },
+        artifact: apkArtifact
+          ? {
+              slug: apkArtifact.slug,
+              title: apkArtifact.title || 'hash3-media.apk',
+              file_size_bytes: apkArtifact.file_size_bytes || 0,
+            }
+          : null,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Failed to check Bitrise build status.' });
+    }
+  });
+
+  app.get('/api/bitrise/artifact/:appSlug/:buildSlug/:artifactSlug', requireAdmin, async (req, res) => {
+    const token = process.env['BITRISE_API_TOKEN']?.trim();
+    if (!token) {
+      return res.status(500).json({ error: 'BITRISE_API_TOKEN is not configured.' });
+    }
+    const appSlug = encodeURIComponent(String(req.params.appSlug || '').trim());
+    const buildSlug = encodeURIComponent(String(req.params.buildSlug || '').trim());
+    const artifactSlug = encodeURIComponent(String(req.params.artifactSlug || '').trim());
+
+    try {
+      const detailRes = await bitriseApiFetch(
+        token,
+        `/apps/${appSlug}/builds/${buildSlug}/artifacts/${artifactSlug}`
+      );
+      if (!detailRes.ok) {
+        return res.status(404).json({ error: 'Bitrise artifact not found.' });
+      }
+      const detailJson = (await detailRes.json()) as {
+        data?: { expiring_download_url?: string; title?: string };
+      };
+      const downloadUrl = detailJson.data?.expiring_download_url;
+      if (!downloadUrl) {
+        return res.status(404).json({ error: 'Bitrise download link not available yet.' });
+      }
+      const fileRes = await fetch(downloadUrl);
+      if (!fileRes.ok) {
+        return res.status(502).json({ error: 'Could not download APK file from Bitrise storage.' });
+      }
+      const apkBuffer = Buffer.from(await fileRes.arrayBuffer());
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="hash3-media.apk"');
+      res.send(apkBuffer);
+    } catch {
+      return res.status(500).json({ error: 'Failed to stream APK artifact from Bitrise.' });
     }
   });
 

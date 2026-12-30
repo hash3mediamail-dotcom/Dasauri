@@ -18,8 +18,17 @@ import {
   CheckCircle2,
   RefreshCw,
   LogOut,
+  Smartphone,
+  Upload,
+  Video,
+  Users,
+  LogIn,
+  Loader2,
 } from 'lucide-react';
-import { API_BASE, apiFetch, getAuthToken } from '../lib/api';
+import { API_BASE, apiFetch, getAuthToken, resolveMediaUrl } from '../lib/api';
+import { fastUploadFile } from '../lib/fastUpload';
+import { Avatar } from './Avatar';
+import { syncAnnouncementToFirestore } from '../lib/firestoreSync';
 import type {
   AdminSettings,
   AnnouncementItem,
@@ -57,6 +66,7 @@ interface AdminOverview {
 
 type AdminSection =
   | 'monetization'
+  | 'auto_accounts'
   | 'bandwidth'
   | 'users'
   | 'ads'
@@ -68,12 +78,25 @@ type AdminSection =
   | 'broadcast'
   | 'web_editor';
 
+interface AutoAccountProfile extends Profile {
+  posts_count: number;
+}
+
+interface QueuedBulkVideo {
+  id: string;
+  file: File;
+  name: string;
+  caption: string;
+  sizeMb: string;
+}
+
 interface AdminPanelViewProps {
   onSiteConfigUpdated?: (cfg: SiteConfig) => void;
+  onSwitchAccount?: (user: Profile, token: string) => void;
   onNotify: (msg: string) => void;
 }
 
-export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelViewProps) {
+export function AdminPanelView({ onSiteConfigUpdated, onSwitchAccount, onNotify }: AdminPanelViewProps) {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [section, setSection] = useState<AdminSection>('monetization');
   const [error, setError] = useState('');
@@ -174,10 +197,253 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
     interval: number;
   } | null>(null);
   const [deviceStarting, setDeviceStarting] = useState(false);
+  const [bitriseStatus, setBitriseStatus] = useState<{
+    configured: boolean;
+    connected: boolean;
+    user: { username: string; email: string; slug: string; avatar_url: string } | null;
+    apps: Array<{
+      slug: string;
+      title: string;
+      repo_url: string;
+      repo_owner: string;
+      repo_slug: string;
+      provider: string;
+      project_type: string;
+      is_disabled: boolean;
+      is_public: boolean;
+    }>;
+    error: string | null;
+  } | null>(null);
+  const [bitriseSelectedAppSlug, setBitriseSelectedAppSlug] = useState('');
+  const [bitriseBranch, setBitriseBranch] = useState('main');
+  const [bitriseWorkflow, setBitriseWorkflow] = useState('primary');
+  const [bitriseSyncYml, setBitriseSyncYml] = useState(true);
+  const [bitriseBuilding, setBitriseBuilding] = useState(false);
+  const [bitriseDownloadBusy, setBitriseDownloadBusy] = useState(false);
+  const [bitriseError, setBitriseError] = useState('');
+  const [bitriseBuildResult, setBitriseBuildResult] = useState<{
+    appSlug: string;
+    appTitle: string;
+    buildSlug: string;
+    buildNumber: number | null;
+    buildUrl: string;
+    status: number;
+    statusText: string;
+    artifactSlug: string | null;
+    artifactTitle: string | null;
+  } | null>(null);
   const oauthPopupRef = useRef<Window | null>(null);
   const oauthPopupPollRef = useRef<number | null>(null);
   const devicePollTimerRef = useRef<number | null>(null);
   const pipelinePollRef = useRef<number | null>(null);
+  const bitrisePollRef = useRef<number | null>(null);
+
+  // 10 Auto Accounts & Bulk 300-Video Publishing
+  const [autoAccounts, setAutoAccounts] = useState<AutoAccountProfile[]>([]);
+  const [autoAccountsLoading, setAutoAccountsLoading] = useState(false);
+  const [autoAccountsError, setAutoAccountsError] = useState('');
+  const [selectedAutoIds, setSelectedAutoIds] = useState<string[]>([]);
+  const [bulkVideos, setBulkVideos] = useState<QueuedBulkVideo[]>([]);
+  const [bulkFeed, setBulkFeed] = useState<'video' | 'reel' | 'home'>('video');
+  const [bulkCaptionPrefix, setBulkCaptionPrefix] = useState('');
+  const [bulkUploading, setBulkUploading] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number; stage: string } | null>(null);
+  const [quickPostAccountId, setQuickPostAccountId] = useState<string | null>(null);
+  const [quickPostFeed, setQuickPostFeed] = useState<'home' | 'video' | 'reel'>('home');
+  const [quickPostMediaType, setQuickPostMediaType] = useState<'text' | 'photo' | 'video' | 'reel'>('video');
+  const [quickPostCaption, setQuickPostCaption] = useState('');
+  const [quickPostFile, setQuickPostFile] = useState<File | null>(null);
+  const [quickPostBusy, setQuickPostBusy] = useState(false);
+  const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(null);
+
+  async function loadAutoAccounts() {
+    setAutoAccountsLoading(true);
+    try {
+      const res = await apiFetch<{ accounts: AutoAccountProfile[] }>('/api/admin/auto-accounts');
+      setAutoAccounts(res.accounts);
+      setSelectedAutoIds((prev) => (prev.length > 0 ? prev : res.accounts.map((a) => a.id)));
+      setAutoAccountsError('');
+    } catch (err) {
+      setAutoAccountsError(err instanceof Error ? err.message : 'Could not load auto accounts.');
+    } finally {
+      setAutoAccountsLoading(false);
+    }
+  }
+
+  function handleSelectBulkVideos(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const maxBytes = 28 * 1024 * 1024;
+    const next: QueuedBulkVideo[] = [];
+    let skippedTooLarge = 0;
+
+    for (const file of Array.from(files)) {
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(file.name);
+      if (!isVideo) continue;
+      if (file.size > maxBytes) {
+        skippedTooLarge++;
+        continue;
+      }
+      const cleanName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      next.push({
+        id: `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        name: file.name,
+        caption: cleanName,
+        sizeMb: (file.size / (1024 * 1024)).toFixed(1),
+      });
+    }
+
+    setBulkVideos((prev) => {
+      const combined = [...prev, ...next];
+      if (combined.length > 300) {
+        onNotify('Queue capped at 300 videos maximum per batch.');
+        return combined.slice(0, 300);
+      }
+      return combined;
+    });
+
+    if (skippedTooLarge > 0) {
+      onNotify(`${skippedTooLarge} video(s) exceeded 28 MB limit and were skipped.`);
+    }
+  }
+
+  async function handleBulkPublish() {
+    if (bulkVideos.length === 0) {
+      setAutoAccountsError('Select up to 300 videos to upload first.');
+      return;
+    }
+    const activeAccounts = autoAccounts.filter((a) => selectedAutoIds.includes(a.id));
+    if (activeAccounts.length === 0) {
+      setAutoAccountsError('Select at least 1 auto account to publish with.');
+      return;
+    }
+
+    setAutoAccountsError('');
+    setBulkUploading(true);
+    setBulkProgress({ done: 0, total: bulkVideos.length, stage: 'Uploading videos...' });
+
+    try {
+      const uploadedItems: Array<{
+        account_id: string;
+        media_url: string;
+        caption: string;
+        feed_type: 'home' | 'video' | 'reel';
+        media_type: 'video' | 'reel';
+      }> = new Array(bulkVideos.length);
+
+      let completed = 0;
+      let cursor = 0;
+      const concurrency = Math.min(2, bulkVideos.length);
+
+      async function worker() {
+        while (cursor < bulkVideos.length) {
+          const idx = cursor++;
+          const vid = bulkVideos[idx];
+          const url = await fastUploadFile(vid.file, 'video');
+          const assignedAccount = activeAccounts[idx % activeAccounts.length];
+          const rawCaption = bulkCaptionPrefix.trim()
+            ? `${bulkCaptionPrefix.trim()} — ${vid.caption}`.trim()
+            : vid.caption;
+          uploadedItems[idx] = {
+            account_id: assignedAccount.id,
+            media_url: url,
+            caption: rawCaption.slice(0, 2000),
+            feed_type: bulkFeed,
+            media_type: bulkFeed === 'reel' ? 'reel' : 'video',
+          };
+          completed++;
+          setBulkProgress({
+            done: completed,
+            total: bulkVideos.length,
+            stage: `Uploaded ${completed} of ${bulkVideos.length} videos...`,
+          });
+        }
+      }
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      setBulkProgress({
+        done: bulkVideos.length,
+        total: bulkVideos.length,
+        stage: `Publishing ${uploadedItems.length} videos across ${activeAccounts.length} accounts...`,
+      });
+
+      const res = await apiFetch<{ created_count: number }>('/api/admin/auto-accounts/bulk-post', {
+        method: 'POST',
+        body: JSON.stringify({ items: uploadedItems }),
+      });
+
+      setBulkVideos([]);
+      onNotify(`Published ${res.created_count} videos across ${activeAccounts.length} auto accounts!`);
+      await Promise.all([loadAutoAccounts(), loadOverview()]);
+    } catch (err) {
+      setAutoAccountsError(err instanceof Error ? err.message : 'Bulk video upload failed.');
+    } finally {
+      setBulkUploading(false);
+      setBulkProgress(null);
+    }
+  }
+
+  async function handleQuickPostSubmit(e: FormEvent, acc: AutoAccountProfile) {
+    e.preventDefault();
+    if (!quickPostCaption.trim() && !quickPostFile) {
+      setAutoAccountsError('Enter a caption or choose a photo/video file.');
+      return;
+    }
+    setAutoAccountsError('');
+    setQuickPostBusy(true);
+    try {
+      let mediaUrl: string | undefined;
+      let resolvedMediaType = quickPostMediaType;
+      if (quickPostFile) {
+        const isVideo =
+          quickPostFile.type.startsWith('video/') ||
+          /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(quickPostFile.name);
+        mediaUrl = await fastUploadFile(quickPostFile, isVideo ? 'video' : 'photo');
+        if (resolvedMediaType === 'text') {
+          resolvedMediaType = isVideo ? 'video' : 'photo';
+        }
+      }
+
+      await apiFetch('/api/admin/auto-accounts/post', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: acc.id,
+          feed_type: quickPostFeed,
+          media_type: resolvedMediaType,
+          caption: quickPostCaption.trim(),
+          media_url: mediaUrl,
+        }),
+      });
+
+      setQuickPostCaption('');
+      setQuickPostFile(null);
+      setQuickPostAccountId(null);
+      onNotify(`Posted publicly as @${acc.username}!`);
+      await Promise.all([loadAutoAccounts(), loadOverview()]);
+    } catch (err) {
+      setAutoAccountsError(err instanceof Error ? err.message : 'Could not publish post.');
+    } finally {
+      setQuickPostBusy(false);
+    }
+  }
+
+  async function handleLoginAsAutoAccount(acc: AutoAccountProfile) {
+    if (!onSwitchAccount) return;
+    setSwitchingAccountId(acc.id);
+    setAutoAccountsError('');
+    try {
+      const res = await apiFetch<{ token: string; user: Profile }>('/api/admin/auto-accounts/login', {
+        method: 'POST',
+        body: JSON.stringify({ account_id: acc.id }),
+      });
+      onSwitchAccount(res.user, res.token);
+    } catch (err) {
+      setAutoAccountsError(err instanceof Error ? err.message : 'Could not switch to account.');
+    } finally {
+      setSwitchingAccountId(null);
+    }
+  }
 
   async function loadOverview() {
     try {
@@ -244,9 +510,34 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
     }
   }
 
+  async function loadBitriseStatus(): Promise<boolean> {
+    try {
+      const status = await apiFetch<NonNullable<typeof bitriseStatus>>('/api/bitrise/status');
+      setBitriseStatus(status);
+      if (status.error) {
+        setBitriseError(status.error);
+      } else {
+        setBitriseError('');
+      }
+      if (status.connected && status.apps.length > 0 && !bitriseSelectedAppSlug) {
+        const preferred =
+          status.apps.find((a) => /hash3/i.test(a.title) || /hash3/i.test(a.repo_slug)) ||
+          status.apps[0];
+        if (preferred) {
+          setBitriseSelectedAppSlug(preferred.slug);
+        }
+      }
+      return status.connected;
+    } catch {
+      return false;
+    }
+  }
+
   useEffect(() => {
     loadOverview();
+    loadAutoAccounts();
     loadGitLabStatus();
+    loadBitriseStatus();
 
     const handleOAuthOutcome = (msg: { type?: string; error?: string } | null) => {
       if (!msg || typeof msg !== 'object') return;
@@ -324,6 +615,7 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
       if (oauthPopupPollRef.current) window.clearInterval(oauthPopupPollRef.current);
       if (devicePollTimerRef.current) window.clearTimeout(devicePollTimerRef.current);
       if (pipelinePollRef.current) window.clearInterval(pipelinePollRef.current);
+      if (bitrisePollRef.current) window.clearInterval(bitrisePollRef.current);
     };
   }, []);
 
@@ -464,10 +756,13 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
 
   async function postAnnouncement(e: FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/admin/announcements', {
+    const res = await apiFetch<{ announcement: AnnouncementItem }>('/api/admin/announcements', {
       method: 'POST',
       body: JSON.stringify({ title: annTitle, body: annBody }),
     });
+    if (res?.announcement) {
+      syncAnnouncementToFirestore(res.announcement).catch(() => {});
+    }
     setAnnTitle('');
     setAnnBody('');
     onNotify('Announcement published to everyone.');
@@ -924,6 +1219,134 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
     }
   }
 
+  async function refreshBitriseBuild(appSlug: string, buildSlug: string) {
+    try {
+      const res = await apiFetch<{
+        build: {
+          slug: string;
+          build_number: number | null;
+          status: number;
+          status_text: string;
+          abort_reason: string | null;
+        };
+        artifact: { slug: string; title: string; file_size_bytes: number } | null;
+      }>(`/api/bitrise/build/${encodeURIComponent(appSlug)}/${encodeURIComponent(buildSlug)}`);
+
+      setBitriseBuildResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              buildNumber: res.build.build_number ?? prev.buildNumber,
+              status: res.build.status,
+              statusText: res.build.status_text || prev.statusText,
+              artifactSlug: res.artifact?.slug ?? prev.artifactSlug,
+              artifactTitle: res.artifact?.title ?? prev.artifactTitle,
+            }
+          : prev
+      );
+
+      if (res.build.status !== 0) {
+        if (bitrisePollRef.current) {
+          window.clearInterval(bitrisePollRef.current);
+          bitrisePollRef.current = null;
+        }
+        if (res.build.status === 1) {
+          onNotify('Bitrise Android APK build finished cleanly!');
+        } else if (res.build.abort_reason) {
+          setBitriseError(`Bitrise build ${res.build.status_text}: ${res.build.abort_reason}`);
+        }
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }
+
+  async function startBitriseBuild(e: FormEvent) {
+    e.preventDefault();
+    if (!bitriseSelectedAppSlug) {
+      setBitriseError('Select a Bitrise app first.');
+      return;
+    }
+    setBitriseError('');
+    setBitriseBuilding(true);
+    try {
+      const selectedApp = bitriseStatus?.apps.find((a) => a.slug === bitriseSelectedAppSlug);
+      const res = await apiFetch<{
+        app_slug: string;
+        build_slug: string;
+        build_number: number | null;
+        build_url: string;
+        status: number;
+        status_text: string;
+      }>('/api/bitrise/build', {
+        method: 'POST',
+        body: JSON.stringify({
+          appSlug: bitriseSelectedAppSlug,
+          branch: bitriseBranch.trim() || 'main',
+          workflowId: bitriseWorkflow.trim() || 'primary',
+          syncYml: bitriseSyncYml,
+        }),
+      });
+
+      setBitriseBuildResult({
+        appSlug: res.app_slug,
+        appTitle: selectedApp?.title || res.app_slug,
+        buildSlug: res.build_slug,
+        buildNumber: res.build_number,
+        buildUrl: res.build_url,
+        status: res.status,
+        statusText: res.status_text || 'in-progress',
+        artifactSlug: null,
+        artifactTitle: null,
+      });
+
+      onNotify('Bitrise Android APK build started!');
+      if (bitrisePollRef.current) window.clearInterval(bitrisePollRef.current);
+      refreshBitriseBuild(res.app_slug, res.build_slug);
+      bitrisePollRef.current = window.setInterval(() => {
+        refreshBitriseBuild(res.app_slug, res.build_slug);
+      }, 6000);
+    } catch (err) {
+      setBitriseError(err instanceof Error ? err.message : 'Could not trigger Bitrise APK build.');
+    } finally {
+      setBitriseBuilding(false);
+    }
+  }
+
+  async function downloadBitriseApk() {
+    if (!bitriseBuildResult?.artifactSlug) return;
+    setBitriseDownloadBusy(true);
+    setBitriseError('');
+    try {
+      const token = getAuthToken();
+      const res = await fetch(
+        `${API_BASE}/api/bitrise/artifact/${encodeURIComponent(bitriseBuildResult.appSlug)}/${encodeURIComponent(bitriseBuildResult.buildSlug)}/${encodeURIComponent(bitriseBuildResult.artifactSlug)}`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include',
+        }
+      );
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = bitriseBuildResult.artifactTitle || 'hash3-media.apk';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify('Downloading hash3-media.apk from Bitrise...');
+    } catch (err) {
+      setBitriseError(err instanceof Error ? err.message : 'Could not download APK from Bitrise.');
+    } finally {
+      setBitriseDownloadBusy(false);
+    }
+  }
+
   async function applyAiWebEdit(e: FormEvent) {
     e.preventDefault();
     if (!aiPrompt.trim()) return;
@@ -965,6 +1388,7 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
 
   const tabs: Array<{ id: AdminSection; label: string }> = [
     { id: 'monetization', label: 'Monetization & Payments' },
+    { id: 'auto_accounts', label: `Auto Accounts (${autoAccounts.length || 10}) & 300 Videos` },
     { id: 'bandwidth', label: 'Bandwidth & APK' },
     { id: 'users', label: `Users (${data.users.length})` },
     { id: 'ads', label: `Ads Manager (${data.ads?.length || 0})` },
@@ -1805,6 +2229,227 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
                 </form>
               )}
             </div>
+
+            {/* Bitrise CI/CD APK Builder */}
+            <div className="pt-5 border-t border-[#E4E6EB] space-y-4">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-[#683D87]" />
+                    <h3 className="text-base font-bold text-[#050505]">
+                      Bitrise Android APK Builder
+                    </h3>
+                  </div>
+                  <p className="text-xs text-[#65676B] mt-1">
+                    Connect your Bitrise account via <code className="font-mono">BITRISE_API_TOKEN</code> in Settings &gt; Secrets to sync <code className="font-mono">bitrise.yml</code>, trigger APK builds, and download <code className="font-mono">hash3-media.apk</code>.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {bitriseStatus?.connected && bitriseStatus.user && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#166534] bg-[#DCFCE7] px-2.5 py-1 rounded-full">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      @{bitriseStatus.user.username || 'Bitrise Connected'}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => loadBitriseStatus()}
+                    className="min-h-[38px] px-3 rounded-lg bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Refresh Bitrise
+                  </button>
+                </div>
+              </div>
+
+              {bitriseStatus && !bitriseStatus.configured && (
+                <div className="p-3.5 rounded-xl bg-[#FAF5FF] border border-[#D8B4FE] text-xs text-[#581C87] space-y-1.5">
+                  <p className="font-semibold">
+                    Bitrise is ready — add <code className="font-mono">BITRISE_API_TOKEN</code> in AI Studio Settings &gt; Secrets:
+                  </p>
+                  <p>
+                    1. Open{' '}
+                    <a
+                      href="https://app.bitrise.io/me/profile#/security"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-semibold"
+                    >
+                      Bitrise Account Settings → Security
+                    </a>{' '}
+                    and generate a Personal Access Token.
+                  </p>
+                  <p>
+                    2. Add <code className="font-mono">BITRISE_API_TOKEN</code> in AI Studio <strong>Settings &gt; Secrets</strong>, then tap <strong>Refresh Bitrise</strong> above.
+                  </p>
+                </div>
+              )}
+
+              {bitriseError && (
+                <div className="px-3 py-2 rounded-lg bg-[#FEE2E2] text-[#B91C1C] text-xs font-medium">
+                  {bitriseError}
+                </div>
+              )}
+
+              {bitriseStatus?.connected && (
+                <form onSubmit={startBitriseBuild} className="space-y-3 bg-[#F8FAFC] p-4 rounded-xl border border-[#E4E6EB]">
+                  {bitriseStatus.apps.length === 0 ? (
+                    <div className="text-xs text-[#65676B] space-y-1.5">
+                      <p className="font-semibold text-[#050505]">No apps found in your Bitrise account yet.</p>
+                      <p>
+                        Add your Hash3 Media repository on{' '}
+                        <a
+                          href="https://app.bitrise.io/apps/add"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline text-[#1877F2] font-semibold"
+                        >
+                          app.bitrise.io/apps/add
+                        </a>
+                        , then click <strong>Refresh Bitrise</strong> above.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-[#050505] mb-1">
+                            Bitrise App
+                          </label>
+                          <select
+                            value={bitriseSelectedAppSlug}
+                            onChange={(e) => setBitriseSelectedAppSlug(e.target.value)}
+                            className="w-full min-h-[40px] px-3 rounded-lg border border-[#CED0D4] bg-white text-sm"
+                          >
+                            {bitriseStatus.apps.map((appItem) => (
+                              <option key={appItem.slug} value={appItem.slug}>
+                                {appItem.title} ({appItem.provider || 'git'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-[#050505] mb-1">
+                            Git Branch
+                          </label>
+                          <input
+                            type="text"
+                            value={bitriseBranch}
+                            onChange={(e) => setBitriseBranch(e.target.value)}
+                            placeholder="main"
+                            className="w-full min-h-[40px] px-3 rounded-lg border border-[#CED0D4] bg-white text-sm font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-[#050505] mb-1">
+                            Bitrise Workflow ID
+                          </label>
+                          <input
+                            type="text"
+                            value={bitriseWorkflow}
+                            onChange={(e) => setBitriseWorkflow(e.target.value)}
+                            placeholder="primary"
+                            className="w-full min-h-[40px] px-3 rounded-lg border border-[#CED0D4] bg-white text-sm font-mono"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex items-start gap-2.5 text-xs text-[#050505] font-medium cursor-pointer leading-relaxed">
+                        <input
+                          type="checkbox"
+                          checked={bitriseSyncYml}
+                          onChange={(e) => setBitriseSyncYml(e.target.checked)}
+                          className="mt-0.5 shrink-0 rounded border-[#CED0D4]"
+                        />
+                        <span>
+                          Sync Hash3 Media <code className="font-mono">bitrise.yml</code> to Bitrise before building
+                        </span>
+                      </label>
+
+                      {(() => {
+                        const selectedBitriseApp = bitriseStatus.apps.find(
+                          (a) => a.slug === bitriseSelectedAppSlug
+                        );
+                        if (!selectedBitriseApp?.repo_url) return null;
+                        return (
+                          <p className="text-[11px] text-[#65676B] break-all">
+                            Linked Git repo:{' '}
+                            <span className="font-mono text-[#050505]">{selectedBitriseApp.repo_url}</span>
+                          </p>
+                        );
+                      })()}
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="submit"
+                          disabled={bitriseBuilding}
+                          className="min-h-[40px] px-4 rounded-lg bg-[#683D87] hover:bg-[#532E6D] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-2"
+                        >
+                          <Smartphone className="w-4 h-4" />
+                          {bitriseBuilding ? 'Starting Bitrise Build...' : 'Build APK on Bitrise'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {bitriseBuildResult && (
+                    <div className="mt-3 p-3.5 rounded-lg bg-white border border-[#E4E6EB] space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <p className="font-bold text-[#050505]">
+                            {bitriseBuildResult.appTitle}
+                            {bitriseBuildResult.buildNumber ? ` #${bitriseBuildResult.buildNumber}` : ''}
+                          </p>
+                          <p className="text-[#65676B] mt-0.5">
+                            Build Status:{' '}
+                            <span className="font-semibold uppercase text-[#050505]">
+                              {bitriseBuildResult.statusText}
+                            </span>
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              refreshBitriseBuild(
+                                bitriseBuildResult.appSlug,
+                                bitriseBuildResult.buildSlug
+                              )
+                            }
+                            className="min-h-[34px] px-3 rounded-lg bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] font-semibold inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Refresh
+                          </button>
+                          <a
+                            href={bitriseBuildResult.buildUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="min-h-[34px] px-3 rounded-lg bg-[#F0F2F5] hover:bg-[#E4E6EB] text-[#050505] font-semibold inline-flex items-center gap-1"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            View Build Log
+                          </a>
+                          {bitriseBuildResult.artifactSlug && (
+                            <button
+                              type="button"
+                              onClick={downloadBitriseApk}
+                              disabled={bitriseDownloadBusy}
+                              className="min-h-[34px] px-3 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              {bitriseDownloadBusy
+                                ? 'Downloading...'
+                                : `Download ${bitriseBuildResult.artifactTitle || 'hash3-media.apk'}`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
           </div>
         )}
 
@@ -2282,6 +2927,394 @@ export function AdminPanelView({ onSiteConfigUpdated, onNotify }: AdminPanelView
                 Save Web Config Manually
               </button>
             </form>
+          </div>
+        )}
+
+        {section === 'auto_accounts' && (
+          <div className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#050505] flex items-center gap-2">
+                  <Video className="w-4 h-4 text-[#1877F2]" />
+                  Bulk Upload up to 300 Videos &amp; 10 Auto Accounts
+                </h3>
+                <p className="text-xs text-[#65676B] mt-0.5">
+                  Upload up to 300 videos and distribute them evenly across the 10 Auto Accounts (e.g. 200 videos across 10 accounts = 20 videos each). All posts go live on Web &amp; Android APK for every registered user.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadAutoAccounts}
+                disabled={autoAccountsLoading}
+                className="min-h-[36px] px-3 rounded-lg border border-[#E4E6EB] hover:bg-[#F0F2F5] text-xs font-semibold text-[#050505] inline-flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${autoAccountsLoading ? 'animate-spin' : ''}`} />
+                Refresh Accounts
+              </button>
+            </div>
+
+            {autoAccountsError && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-[#FEE2E2] text-[#B91C1C] text-xs font-medium">
+                {autoAccountsError}
+              </div>
+            )}
+
+            {/* Step 1: Select Videos (up to 300) */}
+            <div className="p-4 rounded-xl border border-[#E4E6EB] bg-[#F8FAFC] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-bold text-[#050505]">
+                    1. Select Videos ({bulkVideos.length} / 300 queued)
+                  </p>
+                  <p className="text-xs text-[#65676B]">
+                    Select multiple MP4 / MOV / WEBM videos (up to 28 MB per video, 300 max per batch).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="min-h-[38px] px-4 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    Choose Videos (up to 300)
+                    <input
+                      type="file"
+                      accept="video/*,.mp4,.mov,.webm,.m4v,.3gp,.mkv"
+                      multiple
+                      disabled={bulkUploading}
+                      onChange={(e) => {
+                        handleSelectBulkVideos(e.target.files);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  {bulkVideos.length > 0 && !bulkUploading && (
+                    <button
+                      type="button"
+                      onClick={() => setBulkVideos([])}
+                      className="min-h-[38px] px-3 rounded-lg bg-[#E4E6EB] hover:bg-[#D8DADF] text-[#050505] text-xs font-semibold"
+                    >
+                      Clear Queue
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#050505] mb-1">
+                    Destination Feed
+                  </label>
+                  <select
+                    value={bulkFeed}
+                    disabled={bulkUploading}
+                    onChange={(e) => setBulkFeed(e.target.value as 'video' | 'reel' | 'home')}
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-[#CED0D4] bg-white text-xs font-semibold"
+                  >
+                    <option value="video">Video &amp; Home Feed (Recommended)</option>
+                    <option value="reel">Hash3 Reels</option>
+                    <option value="home">Home Feed</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#050505] mb-1">
+                    Shared Caption Prefix (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={bulkUploading}
+                    value={bulkCaptionPrefix}
+                    onChange={(e) => setBulkCaptionPrefix(e.target.value)}
+                    placeholder="e.g., Trending Now on Hash3 Media"
+                    className="w-full min-h-[40px] px-3 rounded-lg border border-[#CED0D4] bg-white text-xs"
+                  />
+                </div>
+              </div>
+
+              {bulkVideos.length > 0 && (
+                <div className="max-h-48 overflow-y-auto rounded-lg border border-[#E4E6EB] bg-white divide-y divide-[#F0F2F5]">
+                  {bulkVideos.slice(0, 60).map((vid, idx) => {
+                    const activeList = autoAccounts.filter((a) => selectedAutoIds.includes(a.id));
+                    const assignee =
+                      activeList.length > 0 ? activeList[idx % activeList.length] : null;
+                    return (
+                      <div key={vid.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-[#050505] truncate">
+                            #{idx + 1} · {vid.name}
+                          </p>
+                          <p className="text-[11px] text-[#65676B] truncate">
+                            {vid.sizeMb} MB {assignee ? `→ @${assignee.username}` : ''}
+                          </p>
+                        </div>
+                        {!bulkUploading && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBulkVideos((prev) => prev.filter((item) => item.id !== vid.id))
+                            }
+                            aria-label={`Remove ${vid.name}`}
+                            className="p-1.5 rounded-lg hover:bg-[#FEE2E2] text-[#65676B] hover:text-[#DC2626]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {bulkVideos.length > 60 && (
+                    <div className="px-3 py-2 text-[11px] text-[#65676B] text-center bg-[#F8FAFC]">
+                      + {bulkVideos.length - 60} more videos queued (all {bulkVideos.length} will publish)
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Step 2: Choose Auto Accounts & Live Even Split Preview */}
+              <div className="pt-2 border-t border-[#E4E6EB] space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-xs font-bold text-[#050505]">
+                    2. Select Auto Accounts ({selectedAutoIds.length} / {autoAccounts.length} selected)
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={bulkUploading}
+                      onClick={() => setSelectedAutoIds(autoAccounts.map((a) => a.id))}
+                      className="text-xs font-semibold text-[#1877F2] hover:underline"
+                    >
+                      Select All 10
+                    </button>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <button
+                      type="button"
+                      disabled={bulkUploading}
+                      onClick={() => setSelectedAutoIds([])}
+                      className="text-xs font-semibold text-[#65676B] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  {autoAccounts.map((acc) => {
+                    const checked = selectedAutoIds.includes(acc.id);
+                    const selectedIdx = autoAccounts
+                      .filter((a) => selectedAutoIds.includes(a.id))
+                      .findIndex((a) => a.id === acc.id);
+                    const countForAcc =
+                      checked && selectedIdx >= 0 && selectedAutoIds.length > 0
+                        ? Math.floor(bulkVideos.length / selectedAutoIds.length) +
+                          (selectedIdx < bulkVideos.length % selectedAutoIds.length ? 1 : 0)
+                        : 0;
+
+                    return (
+                      <label
+                        key={acc.id}
+                        className={`p-2 rounded-lg border text-xs cursor-pointer transition-colors flex items-start gap-2 ${
+                          checked
+                            ? 'border-[#1877F2] bg-[#E7F3FF]/60'
+                            : 'border-[#E4E6EB] bg-white hover:bg-[#F1F5F9]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={bulkUploading}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedAutoIds((prev) =>
+                                prev.includes(acc.id) ? prev : [...prev, acc.id]
+                              );
+                            } else {
+                              setSelectedAutoIds((prev) => prev.filter((id) => id !== acc.id));
+                            }
+                          }}
+                          className="mt-0.5 accent-[#1877F2]"
+                        />
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#050505] truncate">{acc.full_name}</p>
+                          <p className="text-[11px] text-[#65676B] truncate">@{acc.username}</p>
+                          {bulkVideos.length > 0 && checked && (
+                            <p className="text-[10.5px] font-semibold text-[#1877F2] mt-0.5 tabular-nums">
+                              +{countForAcc} videos
+                            </p>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                {bulkProgress && (
+                  <div className="p-3 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#1E3A8A]">
+                      <span className="flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        {bulkProgress.stage}
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        {bulkProgress.done}/{bulkProgress.total}
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-white overflow-hidden">
+                      <div
+                        className="h-full bg-[#1877F2] transition-all"
+                        style={{
+                          width: `${Math.round(
+                            (bulkProgress.done / Math.max(1, bulkProgress.total)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={bulkUploading || bulkVideos.length === 0 || selectedAutoIds.length === 0}
+                  onClick={handleBulkPublish}
+                  className="w-full sm:w-auto min-h-[42px] px-5 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-2"
+                >
+                  <Upload className="w-4 h-4" />
+                  {bulkUploading
+                    ? 'Uploading & Publishing...'
+                    : `Upload & Publish ${bulkVideos.length} Videos Across ${selectedAutoIds.length} Accounts`}
+                </button>
+              </div>
+            </div>
+
+            {/* Step 3: Manage Each of the 10 Auto Accounts (Quick Post + Log In 1-by-1) */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="text-sm font-bold text-[#050505] flex items-center gap-2">
+                  <Users className="w-4 h-4 text-[#1877F2]" />
+                  10 Auto Accounts — Post Directly or Log In 1-by-1
+                </h4>
+              </div>
+
+              <div className="divide-y divide-[#E4E6EB] rounded-xl border border-[#E4E6EB] overflow-hidden bg-white">
+                {autoAccounts.map((acc) => {
+                  const composerOpen = quickPostAccountId === acc.id;
+                  return (
+                    <div key={acc.id} className="p-3.5 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Avatar name={acc.full_name} src={resolveMediaUrl(acc.avatar_url)} size="md" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-[#050505] truncate">
+                              {acc.full_name}
+                            </p>
+                            <p className="text-xs text-[#65676B] truncate tabular-nums">
+                              @{acc.username} · {acc.followers_count} followers · {acc.posts_count} posts
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickPostAccountId(composerOpen ? null : acc.id);
+                              setQuickPostCaption('');
+                              setQuickPostFile(null);
+                              setAutoAccountsError('');
+                            }}
+                            className="min-h-[36px] px-3 rounded-lg bg-[#E7F3FF] hover:bg-[#DBEAFE] text-[#1877F2] text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                            {composerOpen ? 'Close Composer' : 'Post as Account'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={switchingAccountId === acc.id}
+                            onClick={() => handleLoginAsAutoAccount(acc)}
+                            className="min-h-[36px] px-3 rounded-lg bg-[#050505] hover:bg-[#1E293B] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                          >
+                            <LogIn className="w-3.5 h-3.5" />
+                            {switchingAccountId === acc.id ? 'Logging in...' : 'Log In'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {composerOpen && (
+                        <form
+                          onSubmit={(e) => handleQuickPostSubmit(e, acc)}
+                          className="p-3.5 rounded-xl bg-[#F8FAFC] border border-[#E4E6EB] space-y-3"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <select
+                              value={quickPostFeed}
+                              onChange={(e) =>
+                                setQuickPostFeed(e.target.value as 'home' | 'video' | 'reel')
+                              }
+                              className="min-h-[38px] px-3 rounded-lg border border-[#CED0D4] bg-white text-xs font-semibold"
+                            >
+                              <option value="home">Home Feed</option>
+                              <option value="video">Video Feed</option>
+                              <option value="reel">Reels</option>
+                            </select>
+                            <select
+                              value={quickPostMediaType}
+                              onChange={(e) =>
+                                setQuickPostMediaType(
+                                  e.target.value as 'text' | 'photo' | 'video' | 'reel'
+                                )
+                              }
+                              className="min-h-[38px] px-3 rounded-lg border border-[#CED0D4] bg-white text-xs font-semibold"
+                            >
+                              <option value="video">Video Post</option>
+                              <option value="reel">Reel Post</option>
+                              <option value="photo">Photo Post</option>
+                              <option value="text">Text Post</option>
+                            </select>
+                          </div>
+
+                          <textarea
+                            rows={2}
+                            value={quickPostCaption}
+                            onChange={(e) => setQuickPostCaption(e.target.value)}
+                            placeholder={`Write a post as @${acc.username}...`}
+                            className="w-full px-3 py-2 rounded-lg border border-[#CED0D4] bg-white text-xs resize-none focus:border-[#1877F2] focus:outline-none"
+                          />
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="min-h-[36px] px-3 rounded-lg border border-[#CED0D4] bg-white hover:bg-[#F0F2F5] text-xs font-semibold text-[#050505] inline-flex items-center gap-1.5 cursor-pointer">
+                              <Upload className="w-3.5 h-3.5 text-[#1877F2]" />
+                              {quickPostFile ? quickPostFile.name : 'Attach Photo or Video'}
+                              <input
+                                type="file"
+                                accept="image/*,video/*"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null;
+                                  setQuickPostFile(f);
+                                  if (f) {
+                                    const isVid =
+                                      f.type.startsWith('video/') ||
+                                      /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(f.name);
+                                    setQuickPostMediaType(isVid ? 'video' : 'photo');
+                                  }
+                                  e.target.value = '';
+                                }}
+                                className="hidden"
+                              />
+                            </label>
+
+                            <button
+                              type="submit"
+                              disabled={quickPostBusy}
+                              className="min-h-[36px] px-4 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-60 text-white text-xs font-bold"
+                            >
+                              {quickPostBusy ? 'Publishing...' : `Publish as ${acc.first_name}`}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         )}
       </div>

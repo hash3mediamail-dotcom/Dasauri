@@ -12,6 +12,7 @@ import {
   Loader2,
   Maximize2,
   Download,
+  UserCheck,
 } from 'lucide-react';
 import { apiFetch, resolveMediaUrl } from '../lib/api';
 import { fastUploadFile } from '../lib/fastUpload';
@@ -26,6 +27,7 @@ interface ChatViewProps {
   liveMessage: MessageItem | null;
   initialPeerId?: string | null;
   onGoFriends: () => void;
+  onRefreshFriends?: () => void;
   onStartVideoCall: (peer: Profile) => void;
   onOpenProfile?: (userId: string) => void;
   onNotify: (msg: string) => void;
@@ -57,22 +59,28 @@ export function ChatView({
   liveMessage,
   initialPeerId,
   onGoFriends,
+  onRefreshFriends,
   onStartVideoCall,
   onOpenProfile,
   onNotify,
 }: ChatViewProps) {
-  const acceptedIds = new Set<string>();
+  const friendshipByPeerId = new Map<string, Friendship>();
   friendships.forEach((f) => {
-    if (f.status === 'accepted') {
-      acceptedIds.add(f.requester_id === currentUser.id ? f.addressee_id : f.requester_id);
+    if (f.status === 'accepted' || f.status === 'pending') {
+      const peerId = f.requester_id === currentUser.id ? f.addressee_id : f.requester_id;
+      const existing = friendshipByPeerId.get(peerId);
+      if (!existing || f.status === 'accepted') {
+        friendshipByPeerId.set(peerId, f);
+      }
     }
   });
-  const friends = users.filter((u) => acceptedIds.has(u.id));
+  const friends = users.filter((u) => friendshipByPeerId.has(u.id));
   const [selectedPeer, setSelectedPeer] = useState<Profile | null>(null);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
+  const [respondingFriend, setRespondingFriend] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [attachment, setAttachment] = useState<PendingAttachment | null>(null);
   const [lightboxMedia, setLightboxMedia] = useState<{
@@ -86,7 +94,7 @@ export function ChatView({
   // Open chat directly when navigated from Add Friends "Message" button
   useEffect(() => {
     if (!initialPeerId) return;
-    const match = friends.find((f) => f.id === initialPeerId);
+    const match = friends.find((f) => f.id === initialPeerId) || users.find((u) => u.id === initialPeerId);
     if (match) setSelectedPeer(match);
   }, [initialPeerId, friendships, users]);
 
@@ -129,8 +137,8 @@ export function ChatView({
 
   function pickFile(kind: 'image' | 'video' | 'audio', file?: File | null) {
     if (!file) return;
-    if (file.size > 16 * 1024 * 1024) {
-      onNotify('Please pick a file under 16 MB.');
+    if (file.size > 28 * 1024 * 1024) {
+      onNotify('Please pick a file under 28 MB.');
       return;
     }
     if (attachment?.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
@@ -191,6 +199,35 @@ export function ChatView({
     }
   }
 
+  async function handleRespondPending(friendshipId: string, action: 'accept' | 'decline', peerName: string) {
+    setRespondingFriend(true);
+    try {
+      await apiFetch(`/api/friends/${friendshipId}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      onNotify(
+        action === 'accept'
+          ? `Friend request accepted! You can reply to ${peerName} now.`
+          : 'Friend request declined.'
+      );
+      if (action === 'decline') {
+        setSelectedPeer(null);
+      }
+      onRefreshFriends?.();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update friend request.');
+    } finally {
+      setRespondingFriend(false);
+    }
+  }
+
+  const selectedFriendship = selectedPeer ? friendshipByPeerId.get(selectedPeer.id) : undefined;
+  const isIncomingPending =
+    selectedFriendship?.status === 'pending' && selectedFriendship.addressee_id === currentUser.id;
+  const isOutgoingPending =
+    selectedFriendship?.status === 'pending' && selectedFriendship.requester_id === currentUser.id;
+
   if (friends.length === 0) {
     return (
       <div className="bg-white rounded-xl border border-[#E4E6EB] p-8 text-center">
@@ -224,22 +261,34 @@ export function ChatView({
             <span className="text-xs text-[#65676B] tabular-nums">{friends.length}</span>
           </div>
           <div className="divide-y divide-[#E4E6EB] overflow-y-auto flex-1">
-            {friends.map((friend) => (
-              <button
-                key={friend.id}
-                type="button"
-                onClick={() => setSelectedPeer(friend)}
-                className={`w-full px-4 py-3 flex items-center gap-3 text-left transition-colors ${
-                  selectedPeer?.id === friend.id ? 'bg-[#E7F3FF]' : 'hover:bg-[#F0F2F5]'
-                }`}
-              >
-                <Avatar name={friend.full_name} src={friend.avatar_url} size="md" />
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[#050505] truncate">{friend.full_name}</p>
-                  <p className="text-xs text-[#65676B] truncate">@{friend.username}</p>
-                </div>
-              </button>
-            ))}
+            {friends.map((friend) => {
+              const fs = friendshipByPeerId.get(friend.id);
+              const pendingLabel =
+                fs?.status === 'pending'
+                  ? fs.addressee_id === currentUser.id
+                    ? ' · Accept to reply'
+                    : ' · Request sent'
+                  : '';
+              return (
+                <button
+                  key={friend.id}
+                  type="button"
+                  onClick={() => setSelectedPeer(friend)}
+                  className={`w-full px-4 py-3 flex items-center gap-3 text-left transition-colors ${
+                    selectedPeer?.id === friend.id ? 'bg-[#E7F3FF]' : 'hover:bg-[#F0F2F5]'
+                  }`}
+                >
+                  <Avatar name={friend.full_name} src={friend.avatar_url} size="md" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold text-[#050505] truncate">{friend.full_name}</p>
+                    <p className="text-xs text-[#65676B] truncate">
+                      @{friend.username}
+                      {pendingLabel && <span className="text-[#1877F2] font-semibold">{pendingLabel}</span>}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </aside>
 
@@ -277,17 +326,19 @@ export function ChatView({
                   </button>
                 </div>
 
-                {/* Top-right Video Call Button */}
-                <button
-                  type="button"
-                  onClick={() => onStartVideoCall(selectedPeer)}
-                  aria-label="Start video call"
-                  title="Video call"
-                  className="min-h-[38px] px-3 rounded-full bg-[#E7F3FF] hover:bg-[#DBEAFE] text-[#1877F2] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                >
-                  <Video className="w-4 h-4" />
-                  <span className="hidden sm:inline">Video Call</span>
-                </button>
+                {/* Top-right Video Call Button (for accepted friends) */}
+                {selectedFriendship?.status === 'accepted' && (
+                  <button
+                    type="button"
+                    onClick={() => onStartVideoCall(selectedPeer)}
+                    aria-label="Start video call"
+                    title="Video call"
+                    className="min-h-[38px] px-3 rounded-full bg-[#E7F3FF] hover:bg-[#DBEAFE] text-[#1877F2] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                  >
+                    <Video className="w-4 h-4" />
+                    <span className="hidden sm:inline">Video Call</span>
+                  </button>
+                )}
               </div>
 
               {/* Messages Feed */}
@@ -452,99 +503,142 @@ export function ChatView({
                 </div>
               )}
 
-              {/* Composer Toolbar & Input */}
-              <form
-                onSubmit={handleSend}
-                className="px-2.5 py-2.5 border-t border-[#E4E6EB] bg-white space-y-2"
-              >
-                <div className="flex items-center gap-1 flex-wrap">
-                  <label
-                    className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#16A34A] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    title="Send picture"
-                  >
-                    <ImageIcon className="w-4 h-4" />
-                    <span className="text-[#475569]">Photo</span>
-                    <input
-                      type="file"
-                      accept="image/*,.heic,.heif"
-                      className="sr-only"
-                      onChange={(e) => {
-                        pickFile('image', e.target.files?.[0]);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-                  <label
-                    className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#DC2626] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    title="Send video"
-                  >
-                    <Film className="w-4 h-4" />
-                    <span className="text-[#475569]">Video</span>
-                    <input
-                      type="file"
-                      accept="video/*,.mp4,.mov,.3gp,.mkv,.webm"
-                      className="sr-only"
-                      onChange={(e) => {
-                        pickFile('video', e.target.files?.[0]);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-                  <label
-                    className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#7C3AED] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    title="Send music"
-                  >
-                    <Music className="w-4 h-4" />
-                    <span className="text-[#475569]">Music</span>
-                    <input
-                      type="file"
-                      accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac"
-                      className="sr-only"
-                      onChange={(e) => {
-                        pickFile('audio', e.target.files?.[0]);
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowEmojiPicker((v) => !v)}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${
-                      showEmojiPicker
-                        ? 'bg-[#E7F3FF] text-[#1877F2]'
-                        : 'hover:bg-[#F0F2F5] text-[#D97706]'
-                    }`}
-                    title="Emojis"
-                  >
-                    <Smile className="w-4 h-4" />
-                    <span className="text-[#475569]">Emoji</span>
-                  </button>
+              {/* Composer Toolbar & Input OR Accept-Request-to-Reply Guard */}
+              {isIncomingPending && selectedFriendship ? (
+                <div className="px-4 py-3.5 border-t border-[#E4E6EB] bg-[#F8FAFC] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#050505] flex items-center gap-1.5">
+                      <UserCheck className="w-4 h-4 text-[#1877F2] shrink-0" />
+                      Friend request pending
+                    </p>
+                    <p className="text-xs text-[#65676B] mt-0.5">
+                      Accept {selectedPeer.first_name}&apos;s friend request before you can reply to their messages.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={respondingFriend}
+                      onClick={() =>
+                        handleRespondPending(selectedFriendship.id, 'accept', selectedPeer.first_name)
+                      }
+                      className="min-h-[38px] px-4 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-60 text-white text-xs font-bold"
+                    >
+                      {respondingFriend ? 'Accepting...' : 'Accept & Reply'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={respondingFriend}
+                      onClick={() =>
+                        handleRespondPending(selectedFriendship.id, 'decline', selectedPeer.first_name)
+                      }
+                      className="min-h-[38px] px-3 rounded-lg bg-[#E4E6EB] hover:bg-[#D8DADF] disabled:opacity-60 text-[#050505] text-xs font-bold"
+                    >
+                      Decline
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {isOutgoingPending && (
+                    <div className="px-3.5 py-2 border-t border-[#E4E6EB] bg-[#EFF6FF] text-[11px] font-medium text-[#1E3A8A]">
+                      Friend request pending — {selectedPeer.first_name} can read your messages now and reply once they accept.
+                    </div>
+                  )}
+                  <form
+                    onSubmit={handleSend}
+                    className="px-2.5 py-2.5 border-t border-[#E4E6EB] bg-white space-y-2"
+                  >
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <label
+                        className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#16A34A] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        title="Send picture"
+                      >
+                        <ImageIcon className="w-4 h-4" />
+                        <span className="text-[#475569]">Photo</span>
+                        <input
+                          type="file"
+                          accept="image/*,.heic,.heif"
+                          className="sr-only"
+                          onChange={(e) => {
+                            pickFile('image', e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <label
+                        className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#DC2626] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        title="Send video"
+                      >
+                        <Film className="w-4 h-4" />
+                        <span className="text-[#475569]">Video</span>
+                        <input
+                          type="file"
+                          accept="video/*,.mp4,.mov,.3gp,.mkv,.webm"
+                          className="sr-only"
+                          onChange={(e) => {
+                            pickFile('video', e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <label
+                        className="relative px-2.5 py-1.5 rounded-lg hover:bg-[#F0F2F5] text-[#7C3AED] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        title="Send music"
+                      >
+                        <Music className="w-4 h-4" />
+                        <span className="text-[#475569]">Music</span>
+                        <input
+                          type="file"
+                          accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac"
+                          className="sr-only"
+                          onChange={(e) => {
+                            pickFile('audio', e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowEmojiPicker((v) => !v)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${
+                          showEmojiPicker
+                            ? 'bg-[#E7F3FF] text-[#1877F2]'
+                            : 'hover:bg-[#F0F2F5] text-[#D97706]'
+                        }`}
+                        title="Emojis"
+                      >
+                        <Smile className="w-4 h-4" />
+                        <span className="text-[#475569]">Emoji</span>
+                      </button>
+                    </div>
 
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder={
-                      attachment ? 'Add a caption (optional)...' : 'Type a message or emoji...'
-                    }
-                    className="flex-1 min-h-[42px] px-4 rounded-full border border-[#CED0D4] text-sm focus:border-[#1877F2] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    disabled={sending || (!draft.trim() && !attachment)}
-                    aria-label="Send message"
-                    className="w-11 h-11 rounded-full bg-[#1877F2] disabled:opacity-50 text-white flex items-center justify-center shrink-0"
-                  >
-                    {sending ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Send className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </form>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                        placeholder={
+                          attachment ? 'Add a caption (optional)...' : 'Type a message or emoji...'
+                        }
+                        className="flex-1 min-h-[42px] px-4 rounded-full border border-[#CED0D4] text-sm focus:border-[#1877F2] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={sending || (!draft.trim() && !attachment)}
+                        aria-label="Send message"
+                        className="w-11 h-11 rounded-full bg-[#1877F2] disabled:opacity-50 text-white flex items-center justify-center shrink-0"
+                      >
+                        {sending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Send className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                </>
+              )}
             </>
           ) : (
             <div className="flex-1 flex items-center justify-center p-6 text-sm text-[#65676B]">

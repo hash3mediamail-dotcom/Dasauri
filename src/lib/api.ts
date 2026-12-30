@@ -37,7 +37,7 @@ function writeCookie(name: string, value: string, maxAgeSeconds = COOKIE_MAX_AGE
   try {
     const expires = new Date(Date.now() + maxAgeSeconds * 1000).toUTCString();
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-    const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+    const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
     document.cookie = `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAgeSeconds}; Expires=${expires}; ${sameSite}`;
   } catch {
     // Ignore cookie errors
@@ -64,7 +64,7 @@ function eraseCookie(name: string) {
   if (typeof document === 'undefined') return;
   try {
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-    const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+    const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
     document.cookie = `${name}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; ${sameSite}`;
   } catch {
     // Ignore cookie errors
@@ -192,6 +192,7 @@ export async function apiFetch<T = unknown>(
   const token = getAuthToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'Hash3MediaApp',
     ...((options.headers as Record<string, string>) || {}),
   };
   if (token) {

@@ -20,11 +20,19 @@ import {
 } from 'lucide-react';
 import type { PostItem } from '../types/hash3';
 import { apiFetch, resolveMediaUrl } from '../lib/api';
-import { downloadMediaFile, formatCount } from '../lib/platform';
+import { downloadMediaFile, formatCount, formatFeedDayLabel } from '../lib/platform';
 import { Avatar } from './Avatar';
 
 interface ReelsViewProps {
   posts: PostItem[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  refreshing?: boolean;
+  totalCount?: number;
+  feedSessionKey?: number;
+  onLoadMore?: () => void;
+  onRefresh?: () => void;
+  onMarkViewed?: (postId: string) => void;
   onUpdated: (post: PostItem) => void;
   onOpenCreate: () => void;
   onOpenProfile?: (userId: string) => void;
@@ -33,12 +41,26 @@ interface ReelsViewProps {
 
 export function ReelsView({
   posts,
+  hasMore = false,
+  loadingMore = false,
+  refreshing = false,
+  totalCount,
+  feedSessionKey = 0,
+  onLoadMore,
+  onRefresh,
+  onMarkViewed,
   onUpdated,
   onOpenCreate,
   onOpenProfile,
   onNotify,
 }: ReelsViewProps) {
-  const reels = posts.filter((p) => p.media_type === 'reel' || p.feed_type === 'reel');
+  const reels = posts.filter(
+    (p) =>
+      p.media_type === 'video' ||
+      p.media_type === 'reel' ||
+      p.feed_type === 'video' ||
+      p.feed_type === 'reel'
+  );
 
   const [muted, setMuted] = useState(true);
   const [pausedId, setPausedId] = useState<string | null>(null);
@@ -61,9 +83,20 @@ export function ReelsView({
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollRafRef = useRef<number | null>(null);
+  const markedViewedRef = useRef<Set<string>>(new Set());
 
   const safeIndex = Math.min(Math.max(0, activeIndex), Math.max(0, reels.length - 1));
   const activeId = reels[safeIndex]?.id || null;
+
+  // Reset scroll to the newest unwatched video whenever the feed refreshes/reopens
+  useEffect(() => {
+    setActiveIndex(0);
+    setPausedId(null);
+    markedViewedRef.current.clear();
+    if (containerRef.current) {
+      containerRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [feedSessionKey]);
 
   // Measure real pixel viewport height (avoids broken 100dvh on older Android WebViews)
   useEffect(() => {
@@ -194,6 +227,26 @@ export function ReelsView({
     }
   }, [activeId, pausedId, muted, reels.length, errorMap, tryPlayVideo]);
 
+  // Mark active video as viewed after staying on screen for 1s (without re-sorting mid-scroll)
+  useEffect(() => {
+    if (!activeId || !onMarkViewed || markedViewedRef.current.has(activeId)) return;
+    const timer = window.setTimeout(() => {
+      if (!markedViewedRef.current.has(activeId)) {
+        markedViewedRef.current.add(activeId);
+        onMarkViewed(activeId);
+      }
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [activeId, onMarkViewed]);
+
+  // Infinite scroll trigger when approaching the end of loaded videos
+  useEffect(() => {
+    if (!hasMore || loadingMore || !onLoadMore || reels.length === 0) return;
+    if (safeIndex >= reels.length - 3) {
+      onLoadMore();
+    }
+  }, [safeIndex, reels.length, hasMore, loadingMore, onLoadMore]);
+
   function handleTogglePlayPause(id: string) {
     const video = videoRefs.current.get(id);
     if (!video || errorMap[id]) return;
@@ -287,18 +340,31 @@ export function ReelsView({
     return (
       <div className="bg-white rounded-2xl border border-[#E4E6EB] p-10 text-center">
         <Clapperboard className="w-10 h-10 text-[#1877F2] mx-auto mb-3" />
-        <h3 className="text-base font-bold text-[#0B1B3F]">No Reels uploaded yet</h3>
+        <h3 className="text-base font-bold text-[#0B1B3F]">No Videos uploaded yet</h3>
         <p className="mt-1 text-sm text-[#64748B] max-w-sm mx-auto">
-          Upload a Reel to watch here in TikTok-style swipe-up auto-play mode. Regular videos and photos appear on Home.
+          Upload a video or Reel to watch here in TikTok-style latest-first swipe-up auto-play mode.
         </p>
-        <button
-          type="button"
-          onClick={onOpenCreate}
-          className="mt-4 min-h-[42px] px-5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold inline-flex items-center gap-1.5"
-        >
-          <Plus className="w-4 h-4" />
-          Post a Reel
-        </button>
+        <div className="mt-4 flex items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenCreate}
+            className="min-h-[42px] px-5 rounded-xl bg-[#1877F2] hover:bg-[#166FE5] text-white text-sm font-semibold inline-flex items-center gap-1.5"
+          >
+            <Plus className="w-4 h-4" />
+            Post a Video
+          </button>
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={refreshing}
+              className="min-h-[42px] px-4 rounded-xl border border-[#CED0D4] bg-white hover:bg-[#F0F2F5] text-[#0B1B3F] text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -318,7 +384,9 @@ export function ReelsView({
           const isLoading = Boolean(loadingMap[reel.id]);
           const hasError = Boolean(errorMap[reel.id]);
           const isNearby = Math.abs(idx - safeIndex) <= 1;
+          const isMountedWindow = Math.abs(idx - safeIndex) <= 3;
           const progressPct = progressMap[reel.id] || 0;
+          const dayLabel = formatFeedDayLabel(reel.created_at);
           const resolvedUrl = resolveMediaUrl(reel.media_url);
           const retrySeed = retrySeedMap[reel.id] || 0;
           const videoSrc = resolvedUrl
@@ -348,6 +416,11 @@ export function ReelsView({
                     draggable={false}
                     className="w-full h-full object-cover select-none"
                   />
+                ) : !isMountedWindow ? (
+                  <div className="w-full h-full bg-[#0B1120] flex flex-col items-center justify-center text-white/60 gap-2">
+                    <Play className="w-10 h-10 text-white/35" />
+                    <span className="text-xs font-medium">{dayLabel || 'Hash3 Video'}</span>
+                  </div>
                 ) : (
                   <video
                     ref={(el) => {
@@ -481,7 +554,7 @@ export function ReelsView({
               <div className="absolute top-2.5 inset-x-2.5 z-30 flex items-center justify-between gap-2 pointer-events-none">
                 <div className="flex items-center gap-1.5 pointer-events-auto">
                   <div className="px-2.5 h-8 rounded-full bg-black/55 backdrop-blur-sm text-white text-[11px] font-semibold tabular-nums flex items-center">
-                    {idx + 1} / {reels.length}
+                    {idx + 1} / {Math.max(reels.length, totalCount || reels.length)}
                   </div>
                   {reels.length > 1 && (
                     <div className="flex items-center gap-1">
@@ -508,6 +581,17 @@ export function ReelsView({
                 </div>
 
                 <div className="flex items-center gap-1.5 pointer-events-auto">
+                  {onRefresh && (
+                    <button
+                      type="button"
+                      onClick={onRefresh}
+                      disabled={refreshing}
+                      aria-label="Refresh latest videos"
+                      className="w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 text-white flex items-center justify-center backdrop-blur-sm disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setMuted((m) => !m)}
@@ -519,11 +603,11 @@ export function ReelsView({
                   <button
                     type="button"
                     onClick={onOpenCreate}
-                    aria-label="Post Reel"
+                    aria-label="Post Video"
                     className="px-2.5 h-8 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-sm"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Reel
+                    Post
                   </button>
                 </div>
               </div>
@@ -575,8 +659,9 @@ export function ReelsView({
                   </p>
                 )}
                 <p className="text-[11px] text-white/75 mt-1 tabular-nums">
+                  {dayLabel ? `${dayLabel} · ` : ''}
                   {formatCount(reel.views_count)} views
-                  {idx < reels.length - 1 ? ' · Swipe up for next' : ''}
+                  {idx < reels.length - 1 || hasMore ? ' · Swipe up for older' : ''}
                 </p>
               </div>
 
@@ -655,6 +740,35 @@ export function ReelsView({
             </div>
           );
         })}
+
+        {/* Infinite-scroll loading indicator */}
+        {loadingMore && (
+          <div className="w-full flex-none py-8 bg-black flex items-center justify-center gap-2.5 text-white/85">
+            <span className="w-5 h-5 rounded-full border-2 border-white/30 border-t-white animate-spin" />
+            <span className="text-xs font-medium">Loading older videos...</span>
+          </div>
+        )}
+
+        {/* Caught-up end card */}
+        {!hasMore && !loadingMore && reels.length > 0 && (
+          <div className="w-full flex-none py-10 px-6 bg-[#0B1120] border-t border-white/10 text-center text-white">
+            <p className="text-sm font-bold">You&apos;re all caught up</p>
+            <p className="text-xs text-white/65 mt-1">
+              You&apos;ve reached the oldest available video in your feed.
+            </p>
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={refreshing}
+                className="mt-4 min-h-[38px] px-4 rounded-full bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                Refresh Latest Videos
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Comments Drawer Modal */}

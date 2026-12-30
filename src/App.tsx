@@ -31,7 +31,11 @@ import {
   setExplicitLoggedOut,
 } from './lib/api';
 import { getActiveFirebaseIdToken, signOutFirebase, testConnection } from './lib/firebase';
-import { syncPostToFirestore } from './lib/firestoreSync';
+import {
+  fetchFirestoreAnnouncements,
+  fetchPublicFirestorePosts,
+  syncPostToFirestore,
+} from './lib/firestoreSync';
 import { isSuperAdminIdentity } from './lib/platform';
 import type {
   AnnouncementItem,
@@ -112,6 +116,12 @@ export default function App() {
   const [createPostOpen, setCreatePostOpen] = useState(false);
 
   const [posts, setPosts] = useState<PostItem[]>([]);
+  const [videoNextCursor, setVideoNextCursor] = useState<string | null>(null);
+  const [videoHasMore, setVideoHasMore] = useState(false);
+  const [videoLoadingMore, setVideoLoadingMore] = useState(false);
+  const [videoRefreshing, setVideoRefreshing] = useState(false);
+  const [videoTotalCount, setVideoTotalCount] = useState(0);
+  const [videoSessionKey, setVideoSessionKey] = useState(0);
   const [statuses, setStatuses] = useState<StatusItem[]>([]);
   const [statusModalOpen, setStatusModalOpen] = useState(false);
   const [pendingStatusFile, setPendingStatusFile] = useState<File | null>(null);
@@ -142,6 +152,11 @@ export default function App() {
   const statusFileInputRef = useRef<HTMLInputElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const callSeqRef = useRef(0);
+  const videoLoadingMoreRef = useRef(false);
+  const userIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    userIdRef.current = user?.id || null;
+  }, [user?.id]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -271,12 +286,18 @@ export default function App() {
           const fbIdToken = await getActiveFirebaseIdToken(1600);
           if (fbIdToken && !cancelled) {
             try {
-              const gRes = await apiFetch<{ token: string; user: Profile }>('/api/auth/google', {
+              const gRes = await apiFetch<{
+                token?: string;
+                user?: Profile;
+                requires_2fa?: boolean;
+              }>('/api/auth/google', {
                 method: 'POST',
                 body: JSON.stringify({ id_token: fbIdToken }),
               });
-              applySession(gRes.user, gRes.token);
-              return;
+              if (gRes.token && gRes.user && !gRes.requires_2fa) {
+                applySession(gRes.user, gRes.token);
+                return;
+              }
             } catch {
               // Fall through to clearing rejected session below
             }
@@ -298,46 +319,228 @@ export default function App() {
     };
   }, []);
 
+  const readLocalViewedIds = useCallback((uid: string | null): Set<string> => {
+    if (!uid || typeof window === 'undefined') return new Set();
+    try {
+      const raw = window.localStorage.getItem(`hash3_viewed_videos_${uid}`);
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  }, []);
+
+  const persistLocalViewedId = useCallback(
+    (uid: string | null, postId: string) => {
+      if (!uid || typeof window === 'undefined') return;
+      try {
+        const current = Array.from(readLocalViewedIds(uid));
+        if (!current.includes(postId)) {
+          current.push(postId);
+          const trimmed = current.slice(-1000);
+          window.localStorage.setItem(`hash3_viewed_videos_${uid}`, JSON.stringify(trimmed));
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    [readLocalViewedIds]
+  );
+
   const loadAuthenticatedData = useCallback(
     async (tab: FeedTab, currentView: AppView = 'feed', targetAuthorId: string | null = null) => {
+      const isFeedQuery = currentView !== 'profile';
+      const isReelFeed = currentView === 'reels' || tab === 'video';
+      if (isReelFeed) setVideoRefreshing(true);
       try {
         const postsQuery =
           currentView === 'profile' && targetAuthorId
             ? `/api/posts?feed=profile&author_id=${encodeURIComponent(targetAuthorId)}`
-            : currentView === 'reels' || tab === 'video'
-            ? '/api/posts?feed=reel'
+            : isReelFeed
+            ? '/api/posts?feed=video&limit=12'
             : '/api/posts?feed=home';
-        const [meRes, postsRes, statusesRes, friendsRes, inboxRes] = await Promise.all([
-          apiFetch<{
-            user: Profile;
-            total_users: number;
-            proxy_threshold: number;
-            site_config?: SiteConfig;
-            payment_availability?: PaymentAvailability;
-          }>('/api/auth/me'),
-          apiFetch<{ posts: PostItem[] }>(postsQuery),
-          apiFetch<{ statuses: StatusItem[] }>('/api/statuses'),
-          apiFetch<{ users: Profile[]; friendships: Friendship[]; referrals: ReferralItem[] }>('/api/friends'),
-          apiFetch<{ announcements: AnnouncementItem[]; notifications: NotificationItem[] }>('/api/inbox'),
-        ]);
+        const [meRes, postsRes, statusesRes, friendsRes, inboxRes, fsPosts, fsAnnouncements] =
+          await Promise.all([
+            apiFetch<{
+              user: Profile;
+              total_users: number;
+              proxy_threshold: number;
+              site_config?: SiteConfig;
+              payment_availability?: PaymentAvailability;
+            }>('/api/auth/me'),
+            apiFetch<{
+              posts: PostItem[];
+              next_cursor?: string | null;
+              has_more?: boolean;
+              total_count?: number;
+            }>(postsQuery),
+            apiFetch<{ statuses: StatusItem[] }>('/api/statuses'),
+            apiFetch<{ users: Profile[]; friendships: Friendship[]; referrals: ReferralItem[] }>('/api/friends'),
+            apiFetch<{ announcements: AnnouncementItem[]; notifications: NotificationItem[] }>('/api/inbox'),
+            isFeedQuery ? fetchPublicFirestorePosts().catch(() => [] as PostItem[]) : Promise.resolve([] as PostItem[]),
+            fetchFirestoreAnnouncements().catch(() => [] as AnnouncementItem[]),
+          ]);
         setUser(meRes.user);
         saveCachedUser(meRes.user);
         setTotalUsers(meRes.total_users);
         setProxyThreshold(meRes.proxy_threshold);
         if (meRes.site_config) setSiteConfig(meRes.site_config);
         if (meRes.payment_availability) setPaymentAvailability(meRes.payment_availability);
-        setPosts(postsRes.posts);
+
+        let mergedPosts = postsRes.posts;
+        if (isFeedQuery && fsPosts.length > 0) {
+          const publicFsPosts = fsPosts.filter((p) => p.visibility !== 'followers');
+          const matchingFsPosts = publicFsPosts.filter((p) =>
+            isReelFeed
+              ? p.media_type === 'video' ||
+                p.media_type === 'reel' ||
+                p.feed_type === 'video' ||
+                p.feed_type === 'reel'
+              : (p.feed_type === 'home' ||
+                  p.feed_type === 'video' ||
+                  p.feed_type === 'announcement' ||
+                  p.is_public_broadcast) &&
+                p.media_type !== 'reel' &&
+                p.feed_type !== 'reel'
+          );
+          const seenIds = new Set(mergedPosts.map((p) => p.id));
+          const extraFsPosts = matchingFsPosts.filter((fsPost) => {
+            if (seenIds.has(fsPost.id)) return false;
+            const fsTs = Date.parse(fsPost.created_at) || 0;
+            const duplicateContent = mergedPosts.some(
+              (apiPost) =>
+                apiPost.caption.trim() === fsPost.caption.trim() &&
+                apiPost.author_username.toLowerCase() === fsPost.author_username.toLowerCase() &&
+                Math.abs((Date.parse(apiPost.created_at) || 0) - fsTs) < 120_000
+            );
+            return !duplicateContent;
+          });
+          if (extraFsPosts.length > 0) {
+            mergedPosts = [...mergedPosts, ...extraFsPosts];
+          }
+        }
+
+        if (isReelFeed) {
+          const localViewed = readLocalViewedIds(meRes.user.id);
+          mergedPosts = [...mergedPosts].sort((a, b) => {
+            const aViewed = Boolean(a.viewed_by_me || localViewed.has(a.id));
+            const bViewed = Boolean(b.viewed_by_me || localViewed.has(b.id));
+            if (aViewed !== bViewed) return aViewed ? 1 : -1;
+            const tsDiff = (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+            if (tsDiff !== 0) return tsDiff;
+            return b.id.localeCompare(a.id);
+          });
+          setVideoNextCursor(postsRes.next_cursor || null);
+          setVideoHasMore(Boolean(postsRes.has_more && postsRes.next_cursor));
+          setVideoTotalCount(postsRes.total_count ?? mergedPosts.length);
+          setVideoSessionKey((k) => k + 1);
+        } else {
+          mergedPosts = [...mergedPosts].sort(
+            (a, b) =>
+              (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) ||
+              b.id.localeCompare(a.id)
+          );
+          setVideoNextCursor(null);
+          setVideoHasMore(false);
+        }
+
+        setPosts(mergedPosts);
+
+        let mergedAnnouncements = inboxRes.announcements;
+        if (fsAnnouncements.length > 0) {
+          const seenAnnIds = new Set(mergedAnnouncements.map((a) => a.id));
+          const extraAnns = fsAnnouncements.filter(
+            (fa) =>
+              !seenAnnIds.has(fa.id) &&
+              !mergedAnnouncements.some(
+                (aa) => aa.title.trim() === fa.title.trim() && aa.body.trim() === fa.body.trim()
+              )
+          );
+          if (extraAnns.length > 0) {
+            mergedAnnouncements = [...mergedAnnouncements, ...extraAnns].sort(
+              (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+            );
+          }
+        }
+
         setStatuses(statusesRes.statuses || []);
         setAllUsers(friendsRes.users);
         setFriendships(friendsRes.friendships);
         setReferrals(friendsRes.referrals);
-        setAnnouncements(inboxRes.announcements);
+        setAnnouncements(mergedAnnouncements);
         setNotifications(inboxRes.notifications);
       } catch {
         // Ignore transient errors
+      } finally {
+        if (isReelFeed) setVideoRefreshing(false);
       }
     },
-    []
+    [readLocalViewedIds]
+  );
+
+  const loadMoreVideos = useCallback(async () => {
+    if (!videoHasMore || !videoNextCursor || videoLoadingMoreRef.current) return;
+    videoLoadingMoreRef.current = true;
+    setVideoLoadingMore(true);
+    try {
+      const res = await apiFetch<{
+        posts: PostItem[];
+        next_cursor?: string | null;
+        has_more?: boolean;
+        total_count?: number;
+      }>(`/api/posts?feed=video&limit=12&cursor=${encodeURIComponent(videoNextCursor)}`);
+      if (Array.isArray(res.posts) && res.posts.length > 0) {
+        setPosts((prev) => {
+          const seen = new Set(prev.map((p) => p.id));
+          const additions = res.posts.filter((p) => !seen.has(p.id));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+      }
+      setVideoNextCursor(res.next_cursor || null);
+      setVideoHasMore(Boolean(res.has_more && res.next_cursor));
+      if (typeof res.total_count === 'number') setVideoTotalCount(res.total_count);
+    } catch {
+      // Allow retrying on next scroll
+    } finally {
+      videoLoadingMoreRef.current = false;
+      setVideoLoadingMore(false);
+    }
+  }, [videoHasMore, videoNextCursor]);
+
+  const refreshVideos = useCallback(() => {
+    loadAuthenticatedData('video', view === 'reels' ? 'reels' : 'feed', null);
+  }, [loadAuthenticatedData, view]);
+
+  const markPostViewed = useCallback(
+    (postId: string) => {
+      if (!postId) return;
+      persistLocalViewedId(userIdRef.current, postId);
+      apiFetch<{ ok: boolean; views_count?: number; viewed_by_me?: boolean }>(
+        `/api/posts/${encodeURIComponent(postId)}/view`,
+        { method: 'POST' }
+      )
+        .then((res) => {
+          setPosts((prev) =>
+            prev.map((p) =>
+              p.id === postId
+                ? {
+                    ...p,
+                    viewed_by_me: true,
+                    views_count:
+                      typeof res.views_count === 'number'
+                        ? Math.max(p.views_count, res.views_count)
+                        : p.views_count,
+                  }
+                : p
+            )
+          );
+        })
+        .catch(() => {
+          // Local viewed state already saved; ignore transient errors (e.g., Firestore-only posts)
+        });
+    },
+    [persistLocalViewedId]
   );
 
   useEffect(() => {
@@ -1028,6 +1231,7 @@ export default function App() {
               liveMessage={liveMessage}
               initialPeerId={chatPeerId}
               onGoFriends={() => setActiveTab('friends')}
+              onRefreshFriends={() => loadAuthenticatedData('chat')}
               onOpenProfile={openMemberProfile}
               onNotify={notify}
               onStartVideoCall={(peer) =>
@@ -1103,6 +1307,14 @@ export default function App() {
           {(view === 'reels' || (view === 'feed' && activeTab === 'video')) && (
             <ReelsView
               posts={posts}
+              hasMore={videoHasMore}
+              loadingMore={videoLoadingMore}
+              refreshing={videoRefreshing}
+              totalCount={videoTotalCount}
+              feedSessionKey={videoSessionKey}
+              onLoadMore={loadMoreVideos}
+              onRefresh={refreshVideos}
+              onMarkViewed={markPostViewed}
               onUpdated={updateSinglePost}
               onOpenCreate={() => setCreatePostOpen(true)}
               onOpenProfile={openMemberProfile}
@@ -1131,7 +1343,14 @@ export default function App() {
           )}
 
           {view === 'admin' && isSuperAdmin && (
-            <AdminPanelView onSiteConfigUpdated={setSiteConfig} onNotify={notify} />
+            <AdminPanelView
+              onSiteConfigUpdated={setSiteConfig}
+              onSwitchAccount={(nextUser, nextToken) => {
+                handleAuthenticated(nextUser, nextToken);
+                notify(`Logged in as ${nextUser.full_name} (@${nextUser.username})`);
+              }}
+              onNotify={notify}
+            />
           )}
 
           {(view === 'notifications' || (view === 'feed' && activeTab === 'notification')) && (

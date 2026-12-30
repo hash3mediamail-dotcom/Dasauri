@@ -235,11 +235,12 @@ service cloud.firestore {
     }
 
     function isValidAnnouncement(data) {
-      return data.keys().hasAll(['adminId', 'title', 'body', 'createdAt'])
-        && data.keys().hasOnly(['adminId', 'title', 'body', 'createdAt'])
+      return data.keys().hasAll(['adminId', 'title', 'body', 'visibility', 'createdAt'])
+        && data.keys().hasOnly(['adminId', 'title', 'body', 'visibility', 'createdAt'])
         && data.adminId is string && isValidId(data.adminId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 1500
+        && data.visibility == 'public'
         && data.createdAt is timestamp;
     }
 
@@ -547,12 +548,16 @@ service cloud.firestore {
     // ---- Announcements ----
     match /announcements/{announcementId} {
       allow get: if isValidId(announcementId) && isSignedIn();
-      allow list: if isSignedIn() && existing().adminId is string;
+      allow list: if isSignedIn() && (isAdmin() || existing().visibility == 'public');
       allow create: if isValidId(announcementId) && isAdmin()
         && isValidAnnouncement(incoming())
         && incoming().adminId == request.auth.uid
         && incoming().createdAt == request.time;
-      allow update, delete: if isValidId(announcementId) && isAdmin();
+      allow update: if isValidId(announcementId) && isAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().adminId == existing().adminId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(announcementId) && isAdmin();
     }
 
     // ---- Reports ----

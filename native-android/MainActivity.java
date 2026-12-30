@@ -4,6 +4,7 @@ import android.Manifest;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.webkit.CookieManager;
 
 import androidx.activity.EdgeToEdge;
 
@@ -20,7 +21,28 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeGoogleAuthPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        enablePersistentCookies();
         requestMediaAndCameraPermissions();
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        CookieManager.getInstance().flush();
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        CookieManager.getInstance().flush();
+    }
+
+    private void enablePersistentCookies() {
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            cookieManager.setAcceptThirdPartyCookies(this.bridge.getWebView(), true);
+        }
     }
 
     private void requestMediaAndCameraPermissions() {

@@ -57,7 +57,10 @@ export function CreatePostModal({
   if (!open) return null;
 
   const savedDefaultVisibility = currentUser.default_post_visibility ?? null;
-  const needsFirstTimePrivacyChoice = savedDefaultVisibility === null;
+  const effectiveVisibility: PostVisibility = isAdmin
+    ? (savedDefaultVisibility ?? 'public')
+    : (savedDefaultVisibility ?? 'public');
+  const needsFirstTimePrivacyChoice = !isAdmin && savedDefaultVisibility === null;
 
   async function handleChooseDefaultPrivacy(choice: PostVisibility) {
     setError('');
@@ -119,7 +122,7 @@ export function CreatePostModal({
         body: JSON.stringify({
           feed_type: feedType,
           media_type: mediaType,
-          visibility: savedDefaultVisibility,
+          visibility: effectiveVisibility,
           caption,
           media_url: uploadedMediaUrl || undefined,
         }),
@@ -258,7 +261,7 @@ export function CreatePostModal({
                       ? 'Uploading file...'
                       : uploadedFileName
                       ? uploadedFileName
-                      : `Tap to upload a ${mediaType === 'photo' ? 'photo' : 'video'} (max 8 MB)`}
+                      : `Tap to upload a ${mediaType === 'photo' ? 'photo' : 'video'} (max 28 MB)`}
                   </span>
                   <span className="text-xs text-[#64748B]">
                     {mediaType === 'photo' ? 'PNG, JPG, WEBP, GIF' : 'MP4, WEBM, MOV'}

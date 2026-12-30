@@ -146,15 +146,19 @@ jobs:
 
       - name: Generate Hash3 Media Android launcher icons
         run: |
-          sudo apt-get update -y && sudo apt-get install -y librsvg2-bin
+          (sudo apt-get update -y && sudo apt-get install -y librsvg2-bin) || true
           RES="android/app/src/main/res"
-          for spec in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
-            IFS=':' read -r dens size fg <<< "$spec"
-            mkdir -p "$RES/mipmap-$dens"
-            rsvg-convert -w "$size" -h "$size" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher.png"
-            rsvg-convert -w "$size" -h "$size" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher_round.png"
-            rsvg-convert -w "$fg" -h "$fg" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher_foreground.png"
-          done
+          if command -v rsvg-convert >/dev/null 2>&1 && [ -f "public/icon-512.svg" ]; then
+            for spec in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+              IFS=':' read -r dens size fg <<< "$spec"
+              mkdir -p "$RES/mipmap-$dens"
+              rsvg-convert -w "$size" -h "$size" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher.png"
+              rsvg-convert -w "$size" -h "$size" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher_round.png"
+              rsvg-convert -w "$fg" -h "$fg" public/icon-512.svg -o "$RES/mipmap-$dens/ic_launcher_foreground.png"
+            done
+          fi
+          mkdir -p "$RES/values"
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1877F2</color>\n</resources>\n' > "$RES/values/ic_launcher_background.xml"
 
       - name: Build Debug APK with Gradle
         working-directory: android
@@ -180,7 +184,10 @@ jobs:
           retention-days: 30
 
       - name: Publish APK to Latest GitHub Release
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: latest
           name: Hash3 Media Android APK (Latest)
@@ -189,4 +196,5 @@ jobs:
             Download `hash3-media.apk` below to install on your Android device.
             Android Debug Signing SHA-1: `${{ env.APK_SHA1 }}`
           files: hash3-media.apk
+          overwrite_files: true
           make_latest: 'true'

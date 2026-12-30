@@ -173,7 +173,7 @@ export function FriendsView({
                         @{reqUsername} · {reqFollowers} followers
                       </p>
                     </button>
-                    <div className="mt-2 flex items-center gap-2">
+                    <div className="mt-2 flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
                         disabled={busyId === req.id}
@@ -181,6 +181,14 @@ export function FriendsView({
                         className="flex-1 sm:flex-none min-h-[38px] px-4 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] disabled:opacity-60 text-white text-xs font-bold"
                       >
                         {busyId === req.id ? 'Accepting...' : 'Accept'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenChat(req.requester_id)}
+                        className="min-h-[38px] px-3 rounded-lg bg-[#E7F3FF] hover:bg-[#DBEAFE] text-[#1877F2] text-xs font-bold inline-flex items-center gap-1"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        Messages
                       </button>
                       <button
                         type="button"
@@ -267,14 +275,24 @@ export function FriendsView({
                       </button>
                     </div>
                   ) : isOutgoing && fs ? (
-                    <button
-                      type="button"
-                      disabled={busyId === fs.id}
-                      onClick={() => cancelRequest(fs.id)}
-                      className="min-h-[36px] px-3 rounded-lg bg-[#E4E6EB] hover:bg-[#D8DADF] text-[#050505] text-xs font-semibold shrink-0"
-                    >
-                      Cancel
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenChat(u.id)}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#1877F2] hover:bg-[#166FE5] text-white text-xs font-bold inline-flex items-center gap-1"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        Message
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === fs.id}
+                        onClick={() => cancelRequest(fs.id)}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#E4E6EB] hover:bg-[#D8DADF] text-[#050505] text-xs font-semibold shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
